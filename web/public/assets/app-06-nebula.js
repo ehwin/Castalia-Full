@@ -258,7 +258,16 @@ function renderNebula(data) {
     .linkDirectionalParticles(0)
     .linkOpacity(0.6)
     .showNavInfo(false)
-    .onNodeClick(node => onStarNodeClick(node))
+    .onNodeClick(node => {
+      /* 星云视图里记忆点没有独立对象，命中它的是我们自己的点云拾取；
+       * 结构球（星域/星系核心）半径大、常常压在点前面 —— 同一个像素上如果点云里有记忆点，
+       * 用户点的肯定是那个点，所以这里让它优先。 */
+      if (currentView === 'nebula' && _nebulaLastX) {
+        const picked = pickNebulaNode({ clientX: _nebulaLastX, clientY: _nebulaLastY });
+        if (picked) { onStarNodeClick(picked); return; }
+      }
+      onStarNodeClick(node);
+    })
     .onNodeHover(node => {
       document.body.style.cursor = node ? 'pointer' : 'default';
       onHoverNode(node);
@@ -266,6 +275,7 @@ function renderNebula(data) {
     })
     .onLinkClick(l => { if (l && graphInstance && typeof graphInstance.emitParticle === 'function') graphInstance.emitParticle(l); })
     .onBackgroundClick(() => {
+      if (_nebulaJustPicked) { _nebulaJustPicked = false; return; }
       if (hoveredNodeId) {
         const n = allNodes.find(x => x.id === hoveredNodeId);
         if (n) { onStarNodeClick(n); return; }
@@ -274,6 +284,7 @@ function renderNebula(data) {
       closePanel();
       updateNebulaState(real);
     });
+  installNebulaPicking();
   addStarField();
   /* 顺序要紧:addNebulaWeb() 内部第一行就 removeNebulaObjects()(清上一帧),
    * 若放在 addNebulaClouds() 之后会**把刚建好的记忆点云/辉光删掉** → 症状"记忆点不出现"、
@@ -420,10 +431,80 @@ function addNebulaClouds(real) {
       extensions: { derivatives: true },
     });
     nebulaPoints = new THREE.Points(geo, mkMat(sceneR * 4.0));
+    /* 拾取映射：position 属性第 i 个点 = real[i]（buildNebulaClouds 的写入顺序）。 */
+    nebulaPoints.userData.nodes = real;
     scene.add(nebulaPoints);
     /* v1.35 去掉所有光晕:这里原本还有一层 sceneR*110 的辉光点(整片光的雾),已删。 */
   } catch (e) { console.error('nebula clouds:', e.message); }
 }
+/* ── 星云点云拾取（2026-11-01）──────────────────────────────────────────────
+ * 星云视图里记忆点不再有 per-node 对象（外观全在点云层，见 buildNode 的快速路径），
+ * 所以 hover/点击不能靠 ForceGraph 的节点射线，改为对点云本身做射线拾取：
+ * 命中 index 直接对应 real[i]。
+ */
+let _nebulaRay = null, _nebulaHoverId = null, _nebulaJustPicked = false;
+let _nebulaLastX = 0, _nebulaLastY = 0;
+let _nebulaDownAt = 0, _nebulaDownX = 0, _nebulaDownY = 0;
+
+function pickNebulaNode(ev) {
+  if (!nebulaPoints || !graphInstance || typeof THREE === 'undefined') return null;
+  const renderer = graphInstance.renderer ? graphInstance.renderer() : null;
+  const el = renderer && renderer.domElement;
+  const nodes = nebulaPoints.userData && nebulaPoints.userData.nodes;
+  if (!el || !nodes || !nodes.length) return null;
+  if (!_nebulaRay) _nebulaRay = new THREE.Raycaster();
+  const rect = el.getBoundingClientRect();
+  const ndc = new THREE.Vector2(
+    ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
+    -((ev.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1,
+  );
+  const cam = graphInstance.camera();
+  _nebulaRay.setFromCamera(ndc, cam);
+  /* 阈值按「屏幕上约 10px」换算成世界单位：worldPerPixel = 2·dist·tan(fov/2)/height */
+  const dist = Math.max(1, cam.position.length());
+  const worldPerPixel = (2 * dist * Math.tan((cam.fov || 50) * Math.PI / 360)) / Math.max(1, rect.height);
+  _nebulaRay.params.Points.threshold = worldPerPixel * 10;
+  const hits = _nebulaRay.intersectObject(nebulaPoints, false);
+  return hits.length ? (nodes[hits[0].index] || null) : null;
+}
+
+function installNebulaPicking() {
+  const renderer = graphInstance && graphInstance.renderer ? graphInstance.renderer() : null;
+  const el = renderer && renderer.domElement;
+  if (!el || el.__nebulaPicking) return;
+  el.__nebulaPicking = true;
+  let last = 0;
+  el.addEventListener('pointerdown', (ev) => {
+    _nebulaDownAt = performance.now(); _nebulaDownX = ev.clientX; _nebulaDownY = ev.clientY;
+    _nebulaLastX = ev.clientX; _nebulaLastY = ev.clientY;
+  }, { passive: true });
+  el.addEventListener('pointermove', (ev) => {
+    if (currentView !== 'nebula') return;
+    const now = performance.now();
+    if (now - last < 40) return;          /* 拾取上限 ~25Hz，别在移动时把主线程占满 */
+    last = now;
+    _nebulaLastX = ev.clientX; _nebulaLastY = ev.clientY;
+    const node = pickNebulaNode(ev);
+    const id = node ? node.id : null;
+    if (id === _nebulaHoverId) return;
+    _nebulaHoverId = id;
+    hoveredNodeId = id;
+    document.body.style.cursor = node ? 'pointer' : 'default';
+    try { onHoverNode(node || null); } catch (e) {}
+    updateNebulaState(window.__nebulaReal || []);
+  }, { passive: true });
+  el.addEventListener('pointerup', (ev) => {
+    if (currentView !== 'nebula' || ev.button !== 0) return;
+    /* 拖拽（转场/旋转）不当作点击：位移 > 6px 或按住 > 600ms 都忽略 */
+    if (Math.hypot(ev.clientX - _nebulaDownX, ev.clientY - _nebulaDownY) > 6) return;
+    if (_nebulaDownAt && performance.now() - _nebulaDownAt > 600) return;
+    const node = pickNebulaNode(ev);
+    if (!node) return;
+    _nebulaJustPicked = true;            /* 让 ForceGraph 的 onBackgroundClick 放过这一次 */
+    onStarNodeClick(node);
+  });
+}
+
 /* v1.18.0 星系走线·高速公路模型(用户方案完整版)
  * 结构: 记忆点 → 出港 gwA(团外缘) ──主干(共享亮管)── 入港 gwB → 记忆点
  * 主干数: 两星座间按路由方向聚类 —— 夹角 < 25° 的并为一根(近夹角=无效操作),

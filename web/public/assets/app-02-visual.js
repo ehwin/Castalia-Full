@@ -23,7 +23,13 @@ const _texCache = new Map();
 
 function sphereGeo(radius) {
   const key = Math.round(radius * 100);
-  if (!_geoCache.has(key)) _geoCache.set(key, new THREE.SphereGeometry(radius, 24, 24));
+  if (!_geoCache.has(key)) {
+    /* 2026-11-01 性能：单帧 5.15M 三角形、4700 draw call，卡在 22fps。
+     * 4640 个记忆点每个都是 24x24 球（≈1150 三角形），屏幕上只有几个像素 —— 纯浪费。
+     * 小点降到 10x8（160 三角形，-86%），只有大球（星域/星系核心，半径 ≥20）留 20x16。 */
+    const seg = radius >= 20 ? [20, 16] : [10, 8];
+    _geoCache.set(key, new THREE.SphereGeometry(radius, seg[0], seg[1]));
+  }
   return _geoCache.get(key);
 }
 
@@ -248,6 +254,21 @@ function buildNode(node) {
     }
     return grp;
   }
+  /* 2026-11-01 性能：星云视图里记忆点的可见外观**全部由点云层(Points)绘制**
+   * （颜色/大小/悬停高亮都走 updateNebulaState 的 aAlpha/aSize 属性）。
+   * 每个点再挂 core/glow/hit/label 四个对象纯粹是浪费：实测 4640 个点的 9271 个
+   * mesh + 4705 draw call/帧，而把核心球隐藏后截图与显示**逐像素完全一致**。
+   * 所以这里直接返回空对象，选中/悬停改由 app-06 的点云拾取处理。 */
+  if (currentView === 'nebula' && !node.group) {
+    const bare = new THREE.Object3D();
+    node.__group = bare;
+    node.__coreMesh = null;
+    node.__glowMesh = null;
+    node.__labelSprite = null;
+    node.__labelMat = null;
+    node.__bareNebula = true;
+    return bare;
+  }
   const size = node.size || 6;
   /* v1.31 配色口径:星云视图里点 = 所属星座色阶(星域一个色系)。
    * 原来固定 memColor()(=memType 色),于是 Hermes 的 user 星团与 LobeHub 的 user 星团
@@ -280,17 +301,14 @@ function buildNode(node) {
   );
   group.add(hit);
 
-  let labelSprite = null, labelMat = null;
-  // V3:文字标签默认隐藏(防密集),选中/悬停时才显示;星系/小星系核心始终显示
+  /* 2026-11-01 性能：标签 sprite 改为**按需创建**。
+   * 原来每个节点都 new 一个 Sprite + 一张 512x64 canvas 纹理（实测 4639 个 sprite /
+   * 4511 张纹理，占满显存并拖慢首帧），而绝大多数点永远不显示标签。
+   * 现在只记文本，真要用（hover/选中/结构标签）时再建 —— 见 ensureLabelSprite()。 */
   const labelText = node.fullText || node.label || '';
-  if (labelText) {
-    labelMat = new THREE.SpriteMaterial({ map: makeLabelTexture(labelText, color), transparent: true, depthTest: false, sizeAttenuation: true });
-    labelSprite = new THREE.Sprite(labelMat);
-    labelSprite.scale.set(size * 6, size * 0.9, 1);
-    labelSprite.position.set(0, -(size + 4), 0);
-    labelSprite.visible = false;
-    group.add(labelSprite);
-  }
+  node.__labelText = labelText || '';
+  node.__labelColor = color;
+  let labelSprite = null, labelMat = null;
 
   let starMesh = null;
   if (node.starred && currentView !== 'nebula') {
@@ -313,6 +331,21 @@ function buildNode(node) {
   return group;
 }
 
+/* 标签 sprite 懒创建：只有真要显示时才付出「一张 canvas 纹理 + 一个 sprite」的代价。 */
+function ensureLabelSprite(node) {
+  if (node.__labelSprite || !node.__labelText || !node.__group) return;
+  const size = node.size || 6;
+  const mat = new THREE.SpriteMaterial({ map: makeLabelTexture(node.__labelText, node.__labelColor || '#94a3b8'),
+    transparent: true, depthTest: false, sizeAttenuation: true });
+  const spr = new THREE.Sprite(mat);
+  spr.scale.set(size * 6, size * 0.9, 1);
+  spr.position.set(0, -(size + 4), 0);
+  spr.visible = false;
+  node.__group.add(spr);
+  node.__labelSprite = spr;
+  node.__labelMat = mat;
+}
+
 /* 单节点视觉状态刷新(选中/导览金高亮/搜索变灰) — 直接改材质,不重建几何/纹理 */
 function applyNodeVisual(node) {
   const isDim = !!node.dimmed;
@@ -320,6 +353,13 @@ function applyNodeVisual(node) {
   const isSel = selectedNodeId != null && node.id === selectedNodeId;
   const isHover = hoveredNodeId != null && node.id === hoveredNodeId;
   /* v1.28 标签分级:结构标签(星域/星座/星系)按缩放档位显隐;记忆点名称只 hover/选中(近档才常驻重要记忆) */
+  {
+    const lv0 = node.__labelLevel;
+    const isCore0 = node.group === 'galaxy-core' || node.group === 'subgalaxy-core';
+    const need0 = lv0 ? labelVisibleAt(lv0)
+      : (!isDim && (isSel || isHover || isCore0 || ((node.__importantLabel || node.__labelAlways))))
+    if (need0 ? !!node.__labelText : !!node.__labelSprite) ensureLabelSprite(node);
+  }
   if (node.__labelSprite) {
     const lv = node.__labelLevel;
     if (lv) node.__labelSprite.visible = !isDim && labelVisibleAt(lv);
