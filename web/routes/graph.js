@@ -359,6 +359,20 @@ function finalizeNebula(nodes, links, pairs, blobKey, geom) {
     n.blobId = k;
     orphanTotal.set(k, (orphanTotal.get(k) || 0) + 1);
   }
+  /* 2026-11-01:无向量节点原来沿**黄金角螺旋**铺满整个块(半径 ≤0.62R、面积均匀),
+   * 结果是一片间距完全一致的规则点阵 —— 星图上肉眼就是"撒得太均匀"。
+   * Hermes/project 实测 931 点里有 182 个走这条路(全是 session_promoted),而且
+   * 每开一次会话就多几个 → 越用越均匀。
+   * 改成:贴在块内**已定位点**旁边(挑一个确定性的锚点 + 小半径抖动)。
+   * 无向量点于是长在真实密度结构上,不再自成一层规则网格。等嵌入恢复后,
+   * 这些点下一次全量重排就会走正常 UMAP。 */
+  const hashStr = (s) => {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0);
+  };
+  const blobPts = new Map();
+  for (const g of gs) blobPts.set(g.key, g.idx.map((i) => P[i]));
   for (const n of nodes) {
     if (placed.has(n.id)) continue;
     const k = n.blobId;
@@ -366,14 +380,20 @@ function finalizeNebula(nodes, links, pairs, blobKey, geom) {
     const R = radiusOf.get(k) || 25;
     const j = orphanSeen.get(k) || 0;
     orphanSeen.set(k, j + 1);
-    const total = Math.max(1, orphanTotal.get(k) || 1);
-    const t = (j + 0.5) / total;                       /* 0..1,面积均匀 */
-    const rad = R * 0.62 * Math.sqrt(t);
-    const a = j * 2.399963229728653;                   /* 黄金角 */
-    const z = Math.cos(Math.sqrt(t) * Math.PI) * rad * 0.5;
-    n.nebulaX = r2(c[0] + rad * Math.cos(a));
-    n.nebulaY = r2(c[1] + rad * Math.sin(a));
-    n.nebulaZ = r2(c[2] + z);
+    const cand = blobPts.get(k) || [];
+    const jitter = Math.max(0.8, R * 0.05);
+    const a = 2.399963229728653 * (j + 1);
+    let bx = c[0], by = c[1], bz = c[2];
+    if (cand.length) {
+      const anchor = cand[hashStr(n.id) % cand.length];
+      const rad = jitter * Math.sqrt((j + 1) / Math.max(1, orphanTotal.get(k) || 1));
+      bx = anchor[0] + rad * Math.cos(a);
+      by = anchor[1] + rad * Math.sin(a);
+      bz = anchor[2] + Math.cos(a * 1.7) * rad * 0.5;
+    }
+    n.nebulaX = r2(bx);
+    n.nebulaY = r2(by);
+    n.nebulaZ = r2(bz);
     n.embX = n.nebulaX; n.embY = n.nebulaY; n.embZ = n.nebulaZ;
     nodeXY.set(n.id, [n.nebulaX, n.nebulaY, n.nebulaZ, k]);
   }

@@ -153,12 +153,35 @@ function umapNd(vectors, dim = 3, onEpoch = null) {
   vectors = projectVectors(vectors);
   if (!UMAP || vectors.length < 6) return null;
   const n = vectors.length;
+  /* 2026-11-01:三个参数开放成环境变量（默认值不变），用于对比「大团摊成均匀雾」的成因：
+   *   GRAPH_UMAP_NEIGHBORS  近邻数。默认 sqrt(n)*1.7 且夹到 32 —— 900+ 点的大团里
+   *                         32 近邻会把局部结构抹平，排出来就是一片均匀的雾。
+   *   GRAPH_UMAP_MINDIST    默认 0.08（原 0.30 会把点摊平）；越小簇越紧、空隙越明显。
+   *   GRAPH_UMAP_SPREAD     簇间基线距离。
+   * 三个都只在**全量重排**时生效（增量落位沿用旧坐标）。 */
+  const _neighborsOverride = (() => {
+    const v = parseInt(process.env.GRAPH_UMAP_NEIGHBORS || '', 10);
+    return Number.isFinite(v) && v > 0 ? v : 0;
+  })();
+  const _minDist = (() => {
+    const v = parseFloat(process.env.GRAPH_UMAP_MINDIST || '');
+    return Number.isFinite(v) && v >= 0 ? v : 0.08;
+  })();
+  const _spread = (() => {
+    const v = parseFloat(process.env.GRAPH_UMAP_SPREAD || '');
+    return Number.isFinite(v) && v > 0 ? v : 1.25;
+  })();
+  /* 2026-11-01:近邻数改成「随规模温和增长」而不是一律顶到 32。
+   * 旧公式 min(32, √n·1.7)：900+ 点的大团直接吃满 32 近邻 → 局部结构被平滑成一片均匀的雾
+   * （Hermes/project 931 点实测：径向密度峰值只有 22.9%，DSH 29.9%、LobeHub 54%）。
+   * 新公式 8+√n/9，夹在 [10,24]：4593 点 → 17；将来 1 万点 → 19，不会把大团抹平。 */
+  const _autoNeighbors = Math.max(10, Math.min(24, Math.round(8 + Math.sqrt(n) / 9)));
   const u = new UMAP({
     nComponents: dim,
-    nNeighbors: Math.max(2, Math.min(32, Math.round(Math.sqrt(n) * 1.7))),
-    /* Retain dense knots and sparse chains in the semantic manifold. */
-    minDist: 0.30,
-    spread: 1.25,
+    nNeighbors: _neighborsOverride || _autoNeighbors,
+    /* 0.08：0.30 时点被摊开、抱不成团；收紧后小簇之间才留得出空隙。 */
+    minDist: _minDist,
+    spread: _spread,
     nEpochs: n < 40 ? 200 : 350,
     random: mulberry32(42),
   });
@@ -256,15 +279,68 @@ function incrementalCoords(pairs, prior, groupOf) {
     const rad = 120 + 22 * Math.sqrt(pairs.length);
     stats.set(k, { c: [Math.cos(a) * rad, Math.sin(a) * rad * 0.6, Math.sin(a * 0.7) * rad * 0.45], n: 0, r: 26 });
   }
+  /* 2026-11-01:新点不再按黄金角螺旋均匀铺在 0.5~0.95R 的环带上（那会让每批新记忆
+   * 都变成一圈间距一致的"撒芝麻"），改成**贴着自己的语义邻居落位**：
+   *   1. 同块已定位点里取至多 400 个锚点（随机投影到 32 维后比余弦，省算力）；
+   *   2. 取最相似的前 4 个，按 sim³ 加权求质心；
+   *   3. 在质心附近抖动 ~5% 块半径 —— 新点于是长在已有的簇边上，密度结构得以延续；
+   *   4. 没向量/没邻居的兜底：随机挑一个已有锚点 + 抖动，仍然落在块内已有密度里。
+   * 复杂度 O(新点 × min(锚点,400) × 32)，1 万点量级也只是毫秒级。 */
+  const anchors = new Map();
+  pairs.forEach((p, i) => {
+    if (!placed[i]) return;
+    const k = groupOf[i];
+    if (!anchors.has(k)) anchors.set(k, []);
+    anchors.get(k).push(i);
+  });
+  const cosine = (a, b) => {
+    let dot = 0, na = 0, nb = 0;
+    const len = Math.min(a.length, b.length);
+    for (let d = 0; d < len; d++) { dot += a[d] * b[d]; na += a[d] * a[d]; nb += b[d] * b[d]; }
+    const den = Math.sqrt(na * nb);
+    return den ? dot / den : 0;
+  };
   for (const [k, idx] of pending) {
     const st = stats.get(k);
     const R = Math.max(14, st.r || 14);
-    idx.forEach((i, j) => {
-      const t = (j + 0.5) / Math.max(1, idx.length);
-      const rad = R * (0.5 + 0.45 * Math.sqrt(t));
-      const a = j * 2.399963229728653;
-      placed[i] = [st.c[0] + rad * Math.cos(a), st.c[1] + rad * Math.sin(a),
-                   st.c[2] + Math.cos(Math.sqrt(t) * Math.PI) * rad * 0.5];
+    const list = anchors.get(k) || [];
+    const stepA = Math.max(1, Math.floor(list.length / 400));
+    const sampled = [];
+    for (let a = 0; a < list.length; a += stepA) sampled.push(list[a]);
+    const need = sampled.concat(idx).filter((i) => pairs[i].v);
+    const proj = projectVectors(need.map((i) => pairs[i].v));
+    const pv = new Map();
+    need.forEach((i, j) => pv.set(i, proj[j]));
+    const jitter = Math.max(1.5, R * 0.05);
+    const rnd = mulberry32(idx.length * 2654435761 + 7);
+    idx.forEach((i) => {
+      const v = pv.get(i);
+      let bx = 0, by = 0, bz = 0, ws = 0;
+      if (v && sampled.length) {
+        const scored = [];
+        for (const a of sampled) {
+          const va = pv.get(a);
+          if (!va) continue;
+          scored.push([cosine(v, va), a]);
+        }
+        scored.sort((x, y) => y[0] - x[0]);
+        const top = scored.slice(0, 4);
+        for (const [sim, a] of top) {
+          const w = Math.max(0.01, sim) ** 3;
+          bx += placed[a][0] * w; by += placed[a][1] * w; bz += placed[a][2] * w; ws += w;
+        }
+        if (top.length && top[0][0] >= 0.65) {           /* 只认真正相似的邻居 */
+          placed[i] = [bx / ws + (rnd() - 0.5) * 2 * jitter,
+                       by / ws + (rnd() - 0.5) * 2 * jitter,
+                       bz / ws + (rnd() - 0.5) * 2 * jitter];
+          return;
+        }
+      }
+      const a = sampled.length ? sampled[Math.floor(rnd() * sampled.length)] : null;
+      const base = a != null ? placed[a] : st.c;
+      placed[i] = [base[0] + (rnd() - 0.5) * 2 * jitter,
+                   base[1] + (rnd() - 0.5) * 2 * jitter,
+                   base[2] + (rnd() - 0.5) * 2 * jitter];
     });
   }
   return placed;

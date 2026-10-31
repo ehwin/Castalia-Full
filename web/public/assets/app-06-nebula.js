@@ -44,11 +44,14 @@ function updateNebulaState(points) {
     const vis = !n.dimmed;
     const emph = n.id === selectedNodeId || n.id === hoveredNodeId;
     const alpha = aAlpha.array[i];
-    const want = vis ? (emph ? 1.0 : 0.96) : 0.05;
+    /* 恢复各自的分层基准(别再一律 0.96/4.0,否则 addNebulaClouds 做的层次会被这一步抹平) */
+    const baseA = typeof n.__baseAlpha === 'number' ? n.__baseAlpha : 0.96;
+    const want = vis ? (emph ? 1.0 : baseA) : 0.05;
     if (alpha !== want) aAlpha.array[i] = want;
     if (aSize) {
       const ss = window.__nebulaSizeScale || 1;
-      const sizeWant = (vis ? (emph ? 6.0 : 4.0) : 1.3) * ss;
+      const baseS = typeof n.__baseSize === 'number' ? n.__baseSize : 4.0 * ss;
+      const sizeWant = vis ? (emph ? Math.max(baseS * 1.6, 5.6 * ss) : baseS) : Math.min(baseS, 1.3 * ss);
       if (aSize.array[i] !== sizeWant) aSize.array[i] = sizeWant;
     }
   }
@@ -370,6 +373,8 @@ function addNebulaClouds(real) {
     const sizeScale = Math.max(0.42, Math.min(1, Math.cbrt(1100 / Math.max(40, N))));
     window.__nebulaSizeScale = sizeScale;
     const baseDot = 4.0 * sizeScale;
+    let maxDeg = 0;
+    for (let i=0;i<N;i++) maxDeg = Math.max(maxDeg, real[i].__degree || 0);
     const positions = new Float32Array(N*3);
     const colors = new Float32Array(N*3);
     const sizes = new Float32Array(N);
@@ -383,7 +388,16 @@ function addNebulaClouds(real) {
        * 同名星座撞成一模一样的颜色 —— 用户实测反馈"Hermes 的颜色怎么和 LobeHub 一样了"。 */
       const c = new THREE.Color(brightenTintHex(n.__nebulaTint) || liftColor(memColor(n), 0.42));   /* v1.40 与点色同步提亮 */
       colors[i*3]=c.r; colors[i*3+1]=c.g; colors[i*3+2]=c.b;
-      sizes[i]=baseDot; alphas[i]=0.96;
+      /* 2026-11-01:点不再一律同尺寸/同亮度(那样整片像均匀粉尘,看不出结构):
+       * 尺寸 1.00~1.45×、亮度 0.62~1.00,由「重要度 60% + 连接度 40%」决定 ——
+       * 有结构的大团自然会亮出来,稀疏区退到背景。上下限收窄,避免大小差盖过布局本身。 */
+      const impW = Math.max(0, Math.min(1, Number(n.importance) || 0.5));
+      const degW = maxDeg > 0 ? Math.min(1, (n.__degree || 0) / maxDeg) : 0;
+      const ring = 0.6 * impW + 0.4 * degW;
+      sizes[i] = baseDot * (1.0 + 0.45 * ring);
+      alphas[i] = 0.76 + 0.24 * ring;   /* 下限别再压暗:用户此前明确嫌 3.2 太暗 */
+      n.__baseSize = sizes[i];
+      n.__baseAlpha = alphas[i];
       luminosities[i]=0.78 + 0.30 * hash01(n.id, 73);
     }
     window.__nebulaReal = real; window.__nebulaColBuf = colors;   /* 自检用 */
