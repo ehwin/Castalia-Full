@@ -1501,6 +1501,10 @@ def toggle_bridge(icon=None, item=None):
 
 # ── LobeHub docker ──
 
+# compose 返回后等应用应答的上限。冷启动实测 3.6s(2026-11-01),给足 IO 慢时的余量;
+# 超过它才算真失败——别再用单次探测结论(那会把 success 报成 failure)。
+LOBEHUB_READY_TIMEOUT = float(os.environ.get("LOBEHUB_READY_TIMEOUT", "60"))
+
 
 def _dec_bytes(b):
     """解码子进程输出:wsl.exe 有时吐 UTF-16LE,用 UTF-8 解码会炸 UnicodeDecodeError
@@ -1656,6 +1660,26 @@ def lobehub_up():
     return up
 
 
+def _wait_lobehub_up(timeout=None, step=0.5):
+    """等 :3210 真的能应答,返回实际等待秒数;超时返回 None。
+
+    `docker compose up -d` 返回只代表容器被创建,应用本身还要几秒才 bind + 首字节
+    (2026-11-01 实测 3.6s)。旧代码单次探测把这段窗口当失败。
+    每轮都清 `_lh_cache` 和 `_http_probe` 的负缓存,否则 5s 缓存会把「还没好」
+    钉死成结论(2026-09-14 / 2026-10-30 都踩过同类)。
+    """
+    t0 = time.time()
+    limit = LOBEHUB_READY_TIMEOUT if timeout is None else float(timeout)
+    while True:
+        _lh_cache["t"] = 0.0
+        _HTTP_CACHE.pop((3210, "/"), None)
+        if lobehub_up():
+            return time.time() - t0
+        if time.time() - t0 >= limit:
+            return None
+        time.sleep(step)
+
+
 def _docker_ready(fresh=False):
     """docker 守护是否活着 —— 守护没起时 compose 会直接失败,必须先判。
 
@@ -1782,10 +1806,19 @@ def start_lobehub(icon=None, item=None):
         logger.info("lobehub up: %s", out[-400:])
         _lh_cache["t"] = 0
         # 2026-09-14 修:旧实现无论成败都弹"已启动" → 用户感觉"选项无效"。现在**复验**后再报。
-        if not lobehub_up():
-            _notify(APP_NAME, "LobeHub 启动失败: " + (_first_err(out) or "容器未就绪,见日志"))
+        # 2026-11-01 修:`compose up -d` 返回 ≠ 应用能应答 —— 实测冷启动 23:55:39.8 返回、
+        # 23:55:43.5 才有第一个 302(3.6s)。旧代码只探一次(_http_probe 0.5s 超时,失败还会
+        # 进 5s 负缓存),必然在这 3.6s 窗口里探空 → 弹"启动失败: 容器未就绪,见日志";
+        # 而 open_lobehub 自己另有 20s 轮询,2s 后照样把窗口打开 —— 用户看到的就是
+        # "说启动失败,但 LobeHub 明明开了"。这里改成等,并把结论写进日志。
+        waited = _wait_lobehub_up(LOBEHUB_READY_TIMEOUT)
+        if waited is None:
+            msg = _first_err(out) or "容器未就绪,见日志"
+            logger.error("lobehub: 等 %.0fs 仍无应答(:3210 未就绪) err=%s", LOBEHUB_READY_TIMEOUT, msg)
+            _notify(APP_NAME, "LobeHub 启动失败: " + msg)
             _refresh_title()
             return
+        logger.info("lobehub ready: compose 返回后 %.1fs 应答 :3210", waited)
         # 2026-09-26 加:容器起来 ≠ Windows 打得开。WSL 镜像网络挂掉时(端口范围被改宽的已知
         # 坑:WSL 报 CreateInstance/CreateVm/ConfigureNetworking/0x8007054f → 回退 networkingMode
         # None → 没网卡没路由),容器内部 3210 正常但 Windows 连不上,表现为"启动失败"。
@@ -1824,10 +1857,12 @@ def open_lobehub(icon=None, item=None):
     def work():
         if not lobehub_up():
             start_lobehub()
-            for _ in range(40):
-                if lobehub_up():
-                    break
-                time.sleep(0.5)
+            # 2026-11-01:旧实现只等 20s,而 WSL 冷启动(docker service + 5 容器)实测能到
+            # 30s+ —— 超时就把 Edge 窗口开在一个还没监听的端口上(用户看到错误页)。
+            # 统一用 LOBEHUB_READY_TIMEOUT,与 start_lobehub 的判据同一个。
+            if _wait_lobehub_up(LOBEHUB_READY_TIMEOUT) is None:
+                logger.warning("open lobehub: 等 %.0fs 仍未应答,窗口照开(可能显示错误页)",
+                               LOBEHUB_READY_TIMEOUT)
         url = "http://localhost:3210"
         # 2026-09-26:走网页壳(webApp.mode=edge → Edge 应用窗口),不再丢进原生外壳 GUI。
         if WEBAPP.get('mode') == 'browser':
