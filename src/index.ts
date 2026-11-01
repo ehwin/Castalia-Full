@@ -34,6 +34,7 @@ import { packContext, deriveCaps, type PackSection } from './contextPack.js';
 import { fedSearchAll, resolveFedLibraries } from './federation/index.js';
 import { runReflectAll } from './reflectAll.js';
 import { ingestEvents, searchEvents, eventStats } from './events.js';
+import { adjudicateInjection, gateModeFromEnv } from './injectGate.js';
 
 /** memory_context 的总字符预算（v1.24：从"盲切"改成按段配额装箱；超预算按优先级整条裁） */
 const PROMPT_BUDGET = Number(process.env.MEMORY_CONTEXT_BUDGET || 24000);
@@ -143,6 +144,7 @@ register(
     memType: z.enum(MEM_TYPES).optional().describe('Filter by usage dimension: user/feedback/project/reference/general'),
     project: z.string().optional().describe('Project namespace (default: CASTALIA_PROJECT env or "default")'),
     projects: z.array(z.string()).optional().describe('Cross-library search: search several libraries in one call (e.g. ["default","shared"]). "*" or ["all"] = every library of this instance. Omit for single-library search. Each result carries its source library in "project".'),
+    gate: z.enum(['off', 'shadow', 'on']).optional().describe('Pair-level injection adjudication. off = never call the LLM (default); shadow = call and report decisions without dropping anything; on = only keep candidates judged A (needed now). Same module as Castalia Lite; the retrieval-side simFloor is not in this repo yet (core drift, see sync_core).'),
   },
   async (args) => {
     try {
@@ -150,11 +152,34 @@ register(
       const r = args.projects && args.projects.length > 0
         ? await searchMemoryAcross({ ...base, projects: args.projects })
         : await searchMemory({ ...base, profile: 'balanced', project: args.project });
+      // 对级裁决（默认 off，与 Lite 同模块）。shadow 只回决策、不改结果；on 只留 label=A。
+      let rows = r;
+      let gateInfo: any = undefined;
+      const gateMode = args.gate ?? gateModeFromEnv();
+      if (gateMode !== 'off' && r.length > 0) {
+        const g = await adjudicateInjection({
+          query: args.query,
+          candidates: r.map(m => ({ id: m.id, text: m.text, similarity: m.similarity })),
+          project: args.project,
+          mode: gateMode,
+        });
+        gateInfo = {
+          mode: g.mode,
+          keep: g.kept.length,
+          drop: g.dropped.length,
+          verdicts: g.verdicts.map(v => ({ id: v.id, decision: v.decision, label: v.label, why: v.why })),
+          errors: g.errors.slice(0, 3),
+        };
+        if (gateMode === 'on') {
+          const keep = new Set(g.kept.map(c => c.id));
+          rows = r.filter(m => keep.has(m.id));
+        }
+      }
       return ok({
         op: 'search',
         query: args.query,
-        count: r.length,
-        results: r.map(m => ({
+        count: rows.length,
+        results: rows.map(m => ({
           project: m.project,
           id: m.id,
           text: m.text.length > 200 ? m.text.substring(0, 200) + '…' : m.text,
@@ -166,6 +191,7 @@ register(
           score: m.score,
           createdAt: m.createdAt,
         })),
+        ...(gateInfo ? { gate: gateInfo } : {}),
         hint: '用 memory_get(id) 取完整内容',
       });
     } catch (e: any) { return err(e.message, 'SEARCH_FAILED'); }
