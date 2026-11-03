@@ -10,6 +10,8 @@ import { CHAR_ID, normalizeProject, isEmbedEnabled } from './env.js';
 import { isMemType, isClosedMemType, normalizeMarkdown, normalizeMemType } from './memType.js';
 import { parseTagsSafe, normalizeTagsForWrite, serializeTags } from './tags.js';
 import { reflectionPolicySafe } from './reflectionFidelity.js';
+import { isDerivedSource, normalizeEvidenceIds, serializeEvidenceIds, evidenceKeyOf, parseEvidenceIds } from './provenance.js';
+import { debugCatch, debugLog } from './log.js';
 let saveCount = 0;
 const CONSOLIDATE_INTERVAL = 50;
 export async function saveMemory(params) {
@@ -17,8 +19,16 @@ export async function saveMemory(params) {
         throw new Error('memory text must not be empty');
     // memdir 路由:按 memType 落对应分类库(memory/<project>/<memType>/memory.sqlite)
     const now = new Date().toISOString();
-    const skipEmbed = params.skipEmbed === true;
     const project = normalizeProject(params.project);
+    // v1.27 来源分界：派生叙述不向量化（它不该成为检索目标，也不该占向量位）、
+    // 记录 provenance，并用 evidence_key 做崩溃重试幂等。
+    const derived = params.derived === true || isDerivedSource(params.source);
+    const generatedBy = params.generatedBy ?? (derived ? (params.source ?? null) : null);
+    const evidenceIds = normalizeEvidenceIds(params.evidenceIds);
+    const evidenceKey = params.evidenceKey ?? (derived ? evidenceKeyOf(generatedBy || 'derived', evidenceIds) : null);
+    // v1.27-B: 派生叙述仍然可检索（降权而非隐藏），所以照常向量化；
+    // 只有调用方显式 skipEmbed（digest 暂存）才不嵌。
+    const skipEmbed = params.skipEmbed === true;
     // 2026-10-27 修复(NF-1):写路径必须用 Safe 版 —— 坏 config.json 不能让 memory_save 失效
     const preserve = reflectionPolicySafe(project) !== 'standard';
     let memType;
@@ -54,7 +64,25 @@ export async function saveMemory(params) {
         scoreConfidence: row.score_confidence, scoreImpact: row.score_impact,
         scorePriority: row.score_priority, scoreUrgency: row.score_urgency,
         identityLocked: !!row.identity_locked,
+        derived: !!row.derived, generatedBy: row.generated_by ?? null,
+        evidenceIds: parseEvidenceIds(row.evidence_ids), evidenceKey: row.evidence_key ?? null,
     });
+    // ═══ v1.27 evidence_key 幂等：同一证据集合 + 同一派生种类只落一行 ═══
+    // 崩溃发生在"写完日记/摘要"与"提交处理进度"之间时，重试必须复用已有派生行，
+    // 不能因为模型重新措辞就多出一条（那正是自我强化/重复摘要的来源）。
+    if (evidenceKey) {
+        for (const mt of DatabaseManager.existingMemTypes(project)) {
+            try {
+                const d = DatabaseManager.getInstance(project, mt);
+                const hit = d.prepare('SELECT * FROM memory WHERE is_active = 1 AND project = ? AND evidence_key = ? LIMIT 1').get(project, evidenceKey);
+                if (hit) {
+                    d.prepare('UPDATE memory SET reference_count = reference_count + 1 WHERE id = ?').run(hit.id);
+                    return recordOf(hit);
+                }
+            }
+            catch { /* 旧库缺列时按无幂等处理 */ }
+        }
+    }
     const exactDup = db.prepare(`
     SELECT * FROM memory
     WHERE is_active = 1 AND project = ? AND ${preserve ? 'TRIM(text) = TRIM(?)' : 'LOWER(TRIM(text)) = LOWER(TRIM(?))'}
@@ -107,7 +135,58 @@ export async function saveMemory(params) {
             // KNN 不可用，跳过去重检查
         }
     }
-    // ═══ 存入新记忆（不管是否近重复，都存） ═══
+    // ═══ v1.28 派生行近重复合并 ═══
+    // 在此之前 isNearDup / dupId 只算不用：检测到了照样 INSERT（旧注释就写着"都存"），
+    // 于是同一个晚上被模型重写成 7 条近似记忆，索引里全是同一件事的不同说法。
+    // 派生行（模型自己写的摘要/日记/洞察）命中近重复时合并到旧行；用户陈述的事实仍照常
+    // 插入——把"两件相似但确实不同的事"合并掉，比多一条更糟。
+    const refreshVector = (rowid) => {
+        if (skipEmbed || !vector)
+            return;
+        try {
+            db.prepare('DELETE FROM vec_memory WHERE rowid = ?').run(BigInt(rowid));
+            db.prepare('INSERT INTO vec_memory (rowid, embedding) VALUES (?, ?)').run(BigInt(rowid), new Float32Array(vector));
+        }
+        catch { /* 无 vec 表时忽略 */ }
+    };
+    const mergeInto = (row) => {
+        const keepLonger = String(text || '').trim().length > String(row.text || '').trim().length;
+        if (keepLonger)
+            db.prepare('UPDATE memory SET text = ?, updated_at = ?, reference_count = reference_count + 1 WHERE id = ?').run(text, now, row.id);
+        else
+            db.prepare('UPDATE memory SET updated_at = ?, reference_count = reference_count + 1 WHERE id = ?').run(now, row.id);
+        if (keepLonger)
+            refreshVector(row.rowid);
+        return recordOf(db.prepare('SELECT * FROM memory WHERE id = ?').get(row.id));
+    };
+    if (derived && dupId) {
+        const merged = db.prepare('SELECT id, text, rowid FROM memory WHERE id = ?').get(dupId);
+        if (merged)
+            return mergeInto(merged);
+    }
+    // ═══ v1.28 同证据派生行合并 ═══
+    // 同一段对话被反复摘要时措辞会变，向量距离常常超过 0.05，近重复检测拦不住；
+    // 证据 id 重叠才是"同一件事"的硬信号。同一天内、派生行、共享 ≥1 个证据且
+    // 重叠 ≥50%（按较小集合算）时，合并到先写的那条。
+    if (derived && evidenceIds.length) {
+        try {
+            const since = new Date(Date.parse(now) - 24 * 60 * 60 * 1000).toISOString();
+            const rows = db.prepare('SELECT id, text, evidence_ids, rowid FROM memory WHERE is_active = 1 AND project = ? AND derived = 1 AND evidence_ids IS NOT NULL AND created_at >= ? LIMIT 200').all(project, since);
+            const mine = new Set(evidenceIds);
+            for (const row of rows) {
+                const theirs = new Set(parseEvidenceIds(row.evidence_ids));
+                let shared = 0;
+                for (const id of theirs)
+                    if (mine.has(id))
+                        shared++;
+                if (!shared || shared / Math.min(mine.size, theirs.size) < 0.5)
+                    continue;
+                return mergeInto(row);
+            }
+        }
+        catch { /* 旧库缺 evidence_ids 列时按旧行为 */ }
+    }
+    // ═══ 存入新记忆（用户陈述的事实、或没命中任何去重信号的派生行） ═══
     const id = generateId();
     // tier + expires_at 计算:显式 expiresAt 优先;否则 temporary 默认 3 天 TTL,standard/critical 永不过期
     const tier = params.tier || 'standard';
@@ -135,12 +214,13 @@ export async function saveMemory(params) {
         scoreConfidence: params.scoreConfidence ?? null, scoreImpact: params.scoreImpact ?? null,
         scorePriority: params.scorePriority ?? null, scoreUrgency: params.scoreUrgency ?? null,
         identityLocked: params.identityLocked === true,
+        derived, generatedBy, evidenceIds, evidenceKey,
     };
     const storeTx = db.transaction(() => {
         db.prepare(`
-      INSERT INTO memory (id, text, project, session_id, type, mem_type, category, subcategory, tags, importance, base_importance, character_id, source, subject, tier, expires_at, is_active, created_at, updated_at, last_accessed_at, accessed_count, reference_count, locked, metadata, title, status, score_confidence, score_impact, score_priority, score_urgency, identity_locked)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(record.id, record.text, record.project, record.sessionId, record.type, record.memType, record.category, record.subcategory, serializeTags(record.tags), record.importance, record.importance, record.characterId, record.source, record.subject, record.tier, record.expiresAt, 1, record.createdAt, record.updatedAt, record.lastAccessedAt, 0, 0, 0, record.metadata, record.title, record.status, record.scoreConfidence, record.scoreImpact, record.scorePriority, record.scoreUrgency, record.identityLocked ? 1 : 0);
+      INSERT INTO memory (id, text, project, session_id, type, mem_type, category, subcategory, tags, importance, base_importance, character_id, source, subject, tier, expires_at, is_active, created_at, updated_at, last_accessed_at, accessed_count, reference_count, locked, metadata, title, status, score_confidence, score_impact, score_priority, score_urgency, identity_locked, derived, generated_by, evidence_ids, evidence_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(record.id, record.text, record.project, record.sessionId, record.type, record.memType, record.category, record.subcategory, serializeTags(record.tags), record.importance, record.importance, record.characterId, record.source, record.subject, record.tier, record.expiresAt, 1, record.createdAt, record.updatedAt, record.lastAccessedAt, 0, 0, 0, record.metadata, record.title, record.status, record.scoreConfidence, record.scoreImpact, record.scorePriority, record.scoreUrgency, record.identityLocked ? 1 : 0, derived ? 1 : 0, generatedBy, serializeEvidenceIds(evidenceIds), evidenceKey);
         // v5.0: 仅在非 skipEmbed 时写入向量
         if (!skipEmbed && vector) {
             const info = db.prepare('SELECT rowid FROM memory WHERE id = ?').get(record.id);
@@ -155,16 +235,34 @@ export async function saveMemory(params) {
             db.prepare('INSERT INTO vec_memory (rowid, embedding) VALUES (?, ?)').run(rowid, new Float32Array(vector));
         }
     });
-    storeTx();
+    try {
+        storeTx();
+    }
+    catch (e) {
+        // v1.27: 唯一索引 ux_memory_evidence_key 兜住跨进程竞态 ——
+        // 两个进程同时算同一批证据时，后到的那个在这里撞约束，回读已存在的行即可。
+        if (evidenceKey && /UNIQUE constraint failed.*evidence_key/i.test(String(e.message))) {
+            for (const mt of DatabaseManager.existingMemTypes(project)) {
+                const d = DatabaseManager.getInstance(project, mt);
+                const hit = d.prepare('SELECT * FROM memory WHERE is_active = 1 AND project = ? AND evidence_key = ? LIMIT 1')
+                    .get(project, evidenceKey);
+                if (hit)
+                    return recordOf(hit);
+            }
+        }
+        throw e;
+    }
     // 定期整理
     saveCount++;
     if (saveCount >= CONSOLIDATE_INTERVAL) {
         saveCount = 0;
         try {
             const { consolidate } = await import('./consolidate.js');
-            consolidate(project).catch(() => { });
+            consolidate(project).catch((e) => debugCatch('store:consolidateInterval', e));
         }
-        catch { }
+        catch (e) {
+            debugCatch('store:consolidateImport', e);
+        }
     }
     return record;
 }
@@ -499,6 +597,7 @@ export async function batchEmbedPending(characterId = 'airi', project, opts = {}
             params.push(characterId);
         }
         conditions.push("COALESCE(m.source, '') != 'conversation_log'");
+        // v1.27-B: 派生叙述参与检索（降权），同样需要补向量；不再排除
         if (project) {
             conditions.push('m.project = ?');
             params.push(proj);
@@ -588,7 +687,13 @@ export async function batchEmbedPending(characterId = 'airi', project, opts = {}
  *   - 同一 S-P-O → 更新 confidence 为 MAX(old, new)，不重复插入
  *   - 不同 S-P-O → 正常插入
  */
-export async function saveFacts(facts, sourceMemoryId = null, characterId = 'airi', project) {
+export async function saveFacts(facts, sourceMemoryId = null, characterId = 'airi', project, // v1.5: 项目隔离
+/**
+ * v1.27 来源出处：跨 memType 的证据不再把 provenance 丢成 NULL。
+ * source_memory_id 仍只在同库（general）时挂 —— 跨库外键本来就是错的；
+ * 但 source / mem_type / evidence_ids 一定落库，事实永远能追回出处。
+ */
+sourceRef) {
     if (!facts || facts.length === 0)
         return { inserted: 0, updated: 0 };
     const db = DatabaseManager.getInstance(project);
@@ -596,13 +701,45 @@ export async function saveFacts(facts, sourceMemoryId = null, characterId = 'air
     const proj = normalizeProject(project);
     let inserted = 0;
     let updated = 0;
+    // 来源校验：必须存在、active、同项目，且不能是派生叙述（模型自己写的解释不能再当出处）
+    let resolvedSourceId = null;
+    let resolvedSource = sourceRef?.source ?? null;
+    let resolvedMemType = sourceRef?.memType ?? null;
+    let resolvedEvidenceIds = serializeEvidenceIds(sourceRef?.evidenceIds);
+    if (sourceMemoryId) {
+        const found = findDbByMemoryId(sourceMemoryId, project);
+        if (found) {
+            const row = found.db.prepare('SELECT source, derived, is_active, project FROM memory WHERE id = ?').get(sourceMemoryId);
+            if (row && row.is_active && normalizeProject(row.project) === proj && !row.derived) {
+                resolvedSource = row.source ?? resolvedSource;
+                resolvedMemType = found.memType;
+                // 跨 memType 不挂本地外键（facts 表在 general 库），provenance 用 source+mem_type 表达
+                resolvedSourceId = found.memType === 'general' ? sourceMemoryId : null;
+            }
+            else {
+                // 派生叙述 / 失活 / 跨项目来源：一律不挂，连出处信息也不留。
+                // 留下"这条事实出自某段模型自述"本身就是把派生记录当成了证据。
+                if (row?.derived) {
+                    debugLog(`[facts] 拒绝派生叙述作为出处: ${sourceMemoryId} (source=${row.source})`);
+                }
+                resolvedSourceId = null;
+                resolvedSource = null;
+                resolvedMemType = null;
+            }
+        }
+        else {
+            resolvedSourceId = null;
+            resolvedSource = null;
+            resolvedMemType = null;
+        }
+    }
     // v1.23.1-fix: 不再依赖 ON CONFLICT 目标（旧实现每次启动 DROP 唯一索引再重建，
     // 一旦重建失败，ON CONFLICT 在 prepare 阶段就抛错 → facts 永久断流）。
     // 这里显式 find→update/insert，并把整批写入 + 互斥失效放进同一个事务。
     const findStmt = db.prepare('SELECT id FROM facts WHERE subject=? AND predicate=? AND object=? AND project=?');
     const insertStmt = db.prepare(`
-    INSERT INTO facts (id, subject, predicate, object, project, confidence, source_memory_id, character_id, is_active, created_at, updated_at, evidence, valid_from, valid_to)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+    INSERT INTO facts (id, subject, predicate, object, project, confidence, source_memory_id, character_id, is_active, created_at, updated_at, evidence, valid_from, valid_to, source_memory_source, source_memory_mem_type, evidence_ids)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
     const updateStmt = db.prepare(`
     UPDATE facts SET
@@ -612,7 +749,10 @@ export async function saveFacts(facts, sourceMemoryId = null, characterId = 'air
       evidence = COALESCE(NULLIF(?, ''), evidence),
       valid_from = COALESCE(?, valid_from),
       valid_to = ?,
-      source_memory_id = COALESCE(?, source_memory_id)
+      source_memory_id = COALESCE(?, source_memory_id),
+      source_memory_source = COALESCE(?, source_memory_source),
+      source_memory_mem_type = COALESCE(?, source_memory_mem_type),
+      evidence_ids = COALESCE(?, evidence_ids)
     WHERE id = ?
   `);
     // v1.23 冲突失效（Graphiti 式）：功能性关系（一个主体只能有一个值）出现新值时，
@@ -637,11 +777,11 @@ export async function saveFacts(facts, sourceMemoryId = null, characterId = 'air
         for (const f of facts) {
             const before = findStmt.get(f.subject, f.predicate, f.object, proj);
             if (before) {
-                updateStmt.run(f.confidence, now, f.evidence ?? '', f.validFrom ?? null, f.validTo ?? null, sourceMemoryId, before.id);
+                updateStmt.run(f.confidence, now, f.evidence ?? '', f.validFrom ?? null, f.validTo ?? null, resolvedSourceId, resolvedSource, resolvedMemType, resolvedEvidenceIds, before.id);
                 updated++;
             }
             else {
-                insertStmt.run(generateId(), f.subject, f.predicate, f.object, proj, f.confidence, sourceMemoryId, characterId, now, now, f.evidence ?? null, f.validFrom ?? null, f.validTo ?? null);
+                insertStmt.run(generateId(), f.subject, f.predicate, f.object, proj, f.confidence, resolvedSourceId, characterId, now, now, f.evidence ?? null, f.validFrom ?? null, f.validTo ?? null, resolvedSource, resolvedMemType, resolvedEvidenceIds);
                 inserted++;
             }
         }
@@ -660,7 +800,9 @@ export async function saveFacts(facts, sourceMemoryId = null, characterId = 'air
         }
     });
     try {
-        applyTx();
+        // v1.27: 读-判-写必须 BEGIN IMMEDIATE —— 多桥进程并发写 facts 时，
+        // deferred 事务会让两个进程读到同一个 before，然后各自 INSERT。
+        applyTx.immediate();
     }
     catch (e) {
         console.error('[facts] 批量写入失败（整批回滚）:', e.message);
@@ -684,10 +826,14 @@ export async function saveFacts(facts, sourceMemoryId = null, characterId = 'air
                 db.prepare('DELETE FROM vec_facts WHERE rowid = ?').run(BigInt(row.rowid));
                 db.prepare('INSERT INTO vec_facts (rowid, embedding) VALUES (?, ?)').run(BigInt(row.rowid), vec);
             }
-            catch { }
+            catch (e) {
+                debugCatch('store:factEmbedRow', e);
+            }
         }
     }
-    catch { }
+    catch (e) {
+        debugCatch('store:factEmbedBatch', e);
+    }
     return { inserted, updated };
 }
 /**
@@ -890,9 +1036,141 @@ export function deleteSessionFragments(project, sessionId) {
         });
         return tx();
     }
-    catch {
+    catch (e) {
+        debugCatch('store:deleteSessionFragments', e);
         return 0;
     }
+}
+/**
+ * v1.26：晋升后精确删 —— 只摘掉「已经被晋升吸走」的那几行，不再整段清空会话滚动状态
+ *
+ * 旧行为（deleteSessionFragments）在晋升成功后按 (project, session_id) 删掉**整条**
+ * session_memory 行。而 session_memory 是「单会话单行滚动快照」（见 upsertSessionMemory），
+ * 于是：只要这一轮 LLM 没有返回新的 sessionMemory，整段滚动状态当场消失；就算返回了，
+ * 没被晋升、也没被新快照覆盖的线索也一并没了。TECHNICAL.md §12 记的就是这一条。
+ *
+ * 这里的口径是「按内容认领」：把快照按行拆开，与晋升文本比对（归一化后互相包含，
+ * 或 bigram Jaccard ≥ 0.6），命中的行才算被吸收，其余原样写回。
+ * 行被删光才硬删整行（连带向量/边，与 deleteSessionFragments 的清法一致）。
+ */
+export function deletePromotedFragments(project, sessionId, promotedTexts) {
+    const db = DatabaseManager.getInstance(project);
+    const proj = normalizeProject(project);
+    const nothing = { removedLines: 0, keptLines: 0, deleted: false };
+    const norm = (s) => String(s || '').toLowerCase().replace(/[^\u4e00-\u9fa5a-z0-9]+/g, '');
+    const bigrams = (s) => {
+        const n = norm(s);
+        const out = new Set();
+        for (let q = 0; q + 2 <= n.length; q++)
+            out.add(n.slice(q, q + 2));
+        return out;
+    };
+    const targets = (promotedTexts || [])
+        .map(t => ({ n: norm(t), bg: bigrams(t) }))
+        .filter(t => t.n.length >= 4);
+    if (targets.length === 0)
+        return nothing;
+    const row = db.prepare(`
+    SELECT rowid, id, text FROM memory
+    WHERE project = ? AND session_id = ? AND source = 'session_memory' AND is_active = 1
+    ORDER BY updated_at DESC LIMIT 1
+  `).get(proj, sessionId);
+    if (!row)
+        return nothing;
+    const lines = String(row.text || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (lines.length === 0)
+        return nothing;
+    const kept = [];
+    let removed = 0;
+    for (const line of lines) {
+        const ln = norm(line);
+        if (ln.length < 4) {
+            kept.push(line);
+            continue;
+        }
+        const lb = bigrams(line);
+        const hit = targets.some(t => {
+            if (t.n.includes(ln))
+                return true; // 该行整句被晋升文本吸走
+            // 该行包住整条晋升文本：要求晋升文本够长、且这一行没有比它长太多，
+            // 否则一个短词（"用户喜欢猫"）就能认领整段快照。
+            if (ln.includes(t.n) && t.n.length >= 5 && ln.length <= t.n.length * 3)
+                return true;
+            if (lb.size < 6 || t.bg.size < 6)
+                return false;
+            let inter = 0;
+            for (const g of lb)
+                if (t.bg.has(g))
+                    inter++;
+            return inter / (lb.size + t.bg.size - inter) >= 0.6; // 换行/标点差异仍认得出是同一句
+        });
+        if (hit)
+            removed++;
+        else
+            kept.push(line);
+    }
+    if (removed === 0)
+        return { removedLines: 0, keptLines: lines.length, deleted: false };
+    if (kept.length === 0) {
+        try {
+            db.prepare('DELETE FROM vec_memory WHERE rowid = ?').run(row.rowid);
+        }
+        catch (e) {
+            debugCatch('store:promotedFragments:vec', e);
+        }
+        try {
+            db.prepare('DELETE FROM edges WHERE source_id = ? OR target_id = ?').run(row.id, row.id);
+        }
+        catch (e) {
+            debugCatch('store:promotedFragments:edges', e);
+        }
+        db.prepare('DELETE FROM memory WHERE id = ?').run(row.id);
+        return { removedLines: removed, keptLines: 0, deleted: true };
+    }
+    db.prepare('UPDATE memory SET text = ?, updated_at = ? WHERE id = ?')
+        .run(kept.join('\n'), new Date().toISOString(), row.id);
+    // 正文变了旧向量就失效；会话草稿行本不该走语义检索，摘掉让它按需重嵌
+    try {
+        db.prepare('DELETE FROM vec_memory WHERE rowid = ?').run(row.rowid);
+    }
+    catch (e) {
+        debugCatch('store:promotedFragments:vec', e);
+    }
+    return { removedLines: removed, keptLines: kept.length, deleted: false };
+}
+/**
+ * v1.26：晋升项立刻补向量（后台、不 await）
+ *
+ * promoteToProject 刻意不嵌（后台反思不能依赖嵌入服务），代价是晋升出来的记忆要等
+ * 重启补账或手动 `reflect_batch_embed` 才能语义检索 —— TECHNICAL.md §12 第一条。
+ * 这里在晋升返回后起火并忘：不阻塞这次反思的响应，失败只记调试日志；
+ * 嵌入服务不可用时干脆不做（行为与旧版一致）。
+ */
+export function embedPromotedInBackground(ids, project, cap = 50) {
+    if (!ids || ids.length === 0)
+        return;
+    if (!isEmbedEnabled()) {
+        debugLog('store:embedPromoted', 'skip — 嵌入未启用（EMBED_MODE=none）');
+        return;
+    }
+    const proj = normalizeProject(project);
+    const list = ids.slice(0, Math.max(0, cap));
+    setTimeout(() => {
+        void (async () => {
+            let ok = 0;
+            for (const id of list) {
+                try {
+                    if (await reEmbedMemory(id, proj))
+                        ok++;
+                }
+                catch (e) {
+                    debugCatch('store:embedPromoted', e);
+                }
+            }
+            if (ok < list.length)
+                debugLog('store:embedPromoted', `${ok}/${list.length} 条晋升项已补向量`);
+        })();
+    }, 0);
 }
 export async function applyIdentityActions(actions, project) {
     const rejected = [];

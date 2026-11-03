@@ -20,12 +20,18 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { normalizeProject, isEmbedEnabled } from './env.js';
 import { isMemType } from './memType.js';
-import { findSimilarCandidates, SimilarCandidate, CONSOLIDATE_SIMILARITY, CONSOLIDATE_MAX_PAIRS } from './consolidate.js';
+import { findSimilarCandidates, SimilarCandidate, CONSOLIDATE_SIMILARITY, CONSOLIDATE_MAX_PAIRS,
+  CONSOLIDATE_WINDOW_TOP, CONSOLIDATE_WINDOW_ROTATE } from './consolidate.js';
 import { getRecentConversations } from './digest.js';
 import { loadPromptOverride } from './promptFile.js';
 import { makeLlmChannel, callLlm, parseJsonRobust, REFLECT_DEEP_MAX_TOKENS } from './reflectionLlm.js';
 export { makeLlmChannel, callLlm, parseJsonRobust, REFLECT_DEEP_MAX_TOKENS, type LlmChannel, type LlmResponse } from './reflectionLlm.js';
 import { fidelitySystemPrompt, reflectionPolicy, reflectionFidelityPrompt, wholeRecordBatches } from './reflectionFidelity.js';
+import { listMemoriesForReflection } from './reflectionSources.js';
+import { claimBatch, completeClaims, releaseClaims, getCursor, setCursor, processOwner, type ProcessCursor } from './processClaims.js';
+
+/** v1.27: 反射处理的 claim 租约。LLM 一批可能跑几分钟，10 分钟不够就按 15 分钟给。 */
+const REFLECT_CLAIM_TTL_MS = 15 * 60 * 1000;
 
 const FACT_EXTRACTION = (process.env.REFLECT_FACT_EXTRACTION || 'auto').trim().toLowerCase();
 const MAX_FACTS = parseInt(process.env.REFLECT_MAX_FACTS || '15', 10) || 15;
@@ -40,6 +46,45 @@ const CONSOLIDATE_MIN_MEMORIES = (() => { const v = parseInt(process.env.CONSOLI
 // 2026-10-23 审计:整合一次 ≈ 2.7 万 prompt + 1.2 万输出、多数 merged=0,而"记忆条数超过 15"这个
 // 门槛永远成立,导致每次桥启动(含重启风暴里每 25 秒一次)都重跑一遍。最小间隔 = 硬闸。
 const CONSOLIDATE_MIN_INTERVAL_HOURS = (() => { const v = parseFloat(process.env.CONSOLIDATE_MIN_INTERVAL_HOURS || '6'); return Number.isFinite(v) && v >= 0 ? v : 6; })();
+
+/** v1.28: 间隔闸改成自适应（默认开）。旧行为「距上次 N 小时就跳过」会把**已找到候选**的轮次一并挡掉：
+ *  活库实测一轮 50 对候选在 6h 内被跳过，等于白算 KNN 也让积压排不出去。
+ *  新规则：候选非空且输入与上次不同 → 该跑就跑；只有「输入没变」或「上次失败」才按时间节流。
+ *  设 0 可退回旧的纯时间闸。 */
+const CONSOLIDATE_ADAPTIVE_INTERVAL = (() => { const v = process.env.CONSOLIDATE_ADAPTIVE_INTERVAL; return v === undefined ? true : !/^(0|false|no)$/i.test(String(v)); })();
+
+/**
+ * v1.28: 整合是否该跑 —— 纯函数，便于加速测试（不用等 6h、不用调 LLM）。
+ * 判定顺序：输入未变 → 上次失败冷却 → （非自适应时）纯时间闸 → 跑。
+ */
+export function decideConsolidateRun(
+  prevState: any,
+  fingerprint: string,
+  candidateCount: number,
+  now: number = Date.now(),
+  floorMs: number = CONSOLIDATE_MIN_INTERVAL_HOURS * 3600 * 1000,
+  adaptive: boolean = CONSOLIDATE_ADAPTIVE_INTERVAL,
+): { run: boolean; reason?: string } {
+  if (!prevState) return { run: true, reason: '首次运行' };
+  const age = now - Date.parse(prevState.at);
+  if (!Number.isFinite(age) || age < 0) return { run: true, reason: '状态时间戳无效' };
+  const sameInput = prevState.fingerprint === fingerprint;
+  const h = (age / 3600000).toFixed(1);
+  if (prevState.ok && sameInput && age < 7 * 24 * 3600 * 1000) {
+    return { run: false, reason: `输入未变（上次 ${h}h 前, merged=${prevState.merged ?? 0}）` };
+  }
+  if (!prevState.ok && age < floorMs) {
+    // 失败冷却与输入是否相同无关：换一片窗口重试同样是重试，坏端点会被连续捶。
+    return { run: false, reason: `上次失败,冷却中（${h}h < ${(floorMs / 3600000).toFixed(0)}h）` };
+  }
+  if (!adaptive && age < floorMs) {
+    return { run: false, reason: `距上次整合 ${h}h,未到最小间隔 ${CONSOLIDATE_MIN_INTERVAL_HOURS}h（非自适应）` };
+  }
+  if (candidateCount === 0 && age < floorMs) {
+    return { run: false, reason: `无候选且未到最小间隔（${h}h）` };
+  }
+  return { run: true, reason: candidateCount > 0 ? `有 ${candidateCount} 对候选,自适应放行` : undefined };
+}
 
 /**
  * v1.23.1: 反思失败退避。反思失败不会写 reflect_summary，于是 24h 闸门永远"已到时间"，
@@ -450,13 +495,27 @@ export async function runAutoReflect(charId: string, limit = 30, project?: strin
       : ((customPrompt ? customPrompt + '\n' : '') + fidelity) + SOURCE_CURSOR_SPEC;
     // v1.23.2-fix: 先落“进行中”状态（原子写），进程被 kill/OOM 时下次不会把半轮当“从未尝试”
     if (batches.length > 0) recordReflectAttempt(normalizeProject(project), false, ['上一轮未完成（进程可能被中断）'], 0);
-    for (const batch of batches) {
+    // v1.27: 会话证据同样要走 claim —— 多个桥并行时不能两个进程同时对同一批对话做反思，
+    // 否则会各写一条摘要（错误去重靠 evidence_key，但白花一次 LLM 调用）。
+    const autoOwner = processOwner();
+    const autoKind = 'auto_reflect';
+    for (const rawBatch of batches) {
+      const claimed = new Set(claimBatch({
+        project, kind: autoKind, owner: autoOwner,
+        keys: rawBatch.map((x: any) => String(x.id)), ttlMs: REFLECT_CLAIM_TTL_MS,
+      }));
+      const batch = rawBatch.filter((x: any) => claimed.has(String(x.id)));
+      if (batch.length === 0) { out.errors.push('本批会话已被其它进程处理（claim 未取到），跳过'); break; }
       const llm = await callLlm(systemPrompt, `请逐条分析以下完整记录，输出反思JSON：\n${JSON.stringify(batch)}`, undefined, REFLECT_DEEP_MAX_TOKENS);
-      if (!llm || llm.finishReason === 'length') { out.errors.push(!llm ? 'LLM 调用失败；本批保留待重试' : 'LLM 输出被截断；本批未应用，保留待重试'); break; }
+      if (!llm || llm.finishReason === 'length') {
+        releaseClaims({ project, kind: autoKind, owner: autoOwner, keys: [...claimed] });
+        out.errors.push(!llm ? 'LLM 调用失败；本批保留待重试' : 'LLM 输出被截断；本批未应用，保留待重试'); break;
+      }
       const parsed = parseJsonRobust(llm.content, false);
       if (!parsed || !Array.isArray(parsed.actions)) {
         // 失败必须可诊断：空响应常是服务端内容过滤(finish=content_filter)，
         // 记下 finish/chars/头部，省得下次只能看到“未返回完整 JSON”再猜。
+        releaseClaims({ project, kind: autoKind, owner: autoOwner, keys: [...claimed] });
         const head = llm.content ? `, head=${JSON.stringify(llm.content.slice(0, 160))}` : '';
         out.errors.push(`未返回完整反思 JSON 和 actions；本批保留待重试（finish=${llm.finishReason || 'n/a'}, chars=${llm.content.length}${head}）`);
         break;
@@ -487,8 +546,12 @@ export async function runAutoReflect(charId: string, limit = 30, project?: strin
         console.error('[reflect] warning:', w);
       }
       out.errors.push(...r.errors);
-      if (r.errors.length) break;
+      if (r.errors.length) {
+        releaseClaims({ project, kind: autoKind, owner: autoOwner, keys: [...claimed] });
+        break;
+      }
       markConversationsReflected(processedIds, project);
+      completeClaims({ project, kind: autoKind, owner: autoOwner, keys: [...claimed] });
       out.processedCount! += processedIds.length;
       out.deferredCount! -= processedIds.length;
       if (processedIds.length < batch.length) { out.errors.push('本批仅部分来源完成；未完成来源保留待重试'); break; }
@@ -504,6 +567,18 @@ export async function runAutoReflect(charId: string, limit = 30, project?: strin
 }
 
 /**
+ * v1.27 一次性迁移：旧 `reflection_scan.last_id` 只存 id，把它映射成
+ * (created_at, memType, rowid) 游标，避免升级后整库从头再反射一遍（那是几十次 LLM 调用）。
+ */
+function seedDeepCursorFromLegacy(project?: string): ProcessCursor | null {
+  const legacy = deepReflectionCursor(project);
+  if (!legacy) return null;
+  const rows = listMemoriesForReflection({ project, after: null, limit: 2000 });
+  const hit = rows.find(r => r.id === legacy);
+  return hit ? { createdAt: hit.createdAt, rowid: hit.rowid, tag: hit.memType } : null;
+}
+
+/**
  * 深度校准:全量记忆 → 去重/画像/图谱
  * v1.20: 分批送模型(默认每批 12 条,单次最多 4 批)。一次性塞 30+ 条会让模型输出超过
  * max_tokens 被截断,JSON 解析失败反而整轮丢弃;分批后每批输出小、必闭合,代价是多次调用。
@@ -515,11 +590,19 @@ export async function runDeepReflect(charId: string, limit = 500, project?: stri
     return { ...base, skipped: true, errors: ['REFLECT_LLM_API_KEY 未配置,跳过反思'] };
   }
   try {
-    const memories = listAllMemories(charId, limit, project) as any[];
-    memories.sort((a, b) => a.id.localeCompare(b.id));
-    const cursor = deepReflectionCursor(project);
-    const nextIndex = memories.findIndex(m => m.id > cursor);
-    if (nextIndex > 0) memories.push(...memories.splice(0, nextIndex));
+    const owner = processOwner();
+    const kind = 'deep_reflect';
+    // v1.27: 输入 = 按 (created_at, memType, rowid) 有序推进的证据扫描，排除派生叙述。
+    // 旧实现按 id 字符串比较轮转，既与时间无关，也无法从中断点恢复。
+    let cursor = getCursor(project, kind);
+    if (!cursor) cursor = seedDeepCursorFromLegacy(project);
+    let scan = listMemoriesForReflection({ project, after: cursor, limit });
+    if (scan.length === 0 && cursor) {
+      // 走到末尾 → 从头再轮一遍（等价于原来的环绕，但游标是持久且可回放的）
+      cursor = null;
+      scan = listMemoriesForReflection({ project, after: null, limit });
+    }
+    const memories = scan;
     if (memories.length === 0) {
       return { ...base, ok: true, memoryCount: 0, skipped: true, errors: ['库为空'] };
     }
@@ -527,8 +610,9 @@ export async function runDeepReflect(charId: string, limit = 500, project?: stri
       id: m.id,
       text: m.text || '',
       type: m.type, memType: m.memType || 'general', category: m.category,
-      tags: m.tags || [], importance: m.importance ?? 0.5,
-      emotionalImpact: m.emotionalImpact ?? 0, tier: m.tier || 'standard',
+      tags: (() => { try { return JSON.parse(m.tags) as string[]; } catch { return []; } })(),
+      importance: m.importance ?? 0.5,
+      emotionalImpact: 0, tier: m.tier || 'standard',
       locked: m.locked || 0, source: m.source || '',
       date: (m.createdAt || '').slice(0, 10),
     }));
@@ -542,14 +626,25 @@ export async function runDeepReflect(charId: string, limit = 500, project?: stri
       actions: 0, applied: 0, factsInserted: 0, factsUpdated: 0, errors: [], receipts: [],
     };
     let okBatches = 0;
-    for (const batch of batches.slice(0, maxCalls)) {
+    for (const rawBatch of batches.slice(0, maxCalls)) {
+      // v1.27: 处理前先取租约 —— 本机多个桥各起一个引擎进程时，同一批证据只能有一个执行者。
+      // 抢不到的键直接跳过；进程被杀后租约到期由下一轮回收（stale reclaim）。
+      const claimed = new Set(claimBatch({
+        project, kind, owner, keys: rawBatch.map((x: any) => String(x.id)), ttlMs: REFLECT_CLAIM_TTL_MS,
+      }));
+      const batch = rawBatch.filter((x: any) => claimed.has(String(x.id)));
+      if (batch.length === 0) { out.errors.push('本批证据已被其它进程处理（claim 未取到），跳过'); break; }
       const userPrompt = `记忆列表(${batch.length} 条)：\n\n${JSON.stringify(batch, null, 1)}\n\n请深度分析本批记忆，返回 JSON 操作对象。`;
       const systemPrompt = reflectionPolicy(project) === 'standard' ? buildDeepReflectPrompt() + '\n' + reflectionFidelityPrompt(project) : fidelitySystemPrompt(project);
       const llm = await callLlm(systemPrompt, userPrompt, undefined, REFLECT_DEEP_MAX_TOKENS);
-      if (!llm) { out.errors.push('LLM 调用失败'); break; }
-      if (llm.finishReason === 'length') { out.errors.push('本批输出被截断，已保留未处理；下次重试'); break; }
+      if (!llm) { releaseClaims({ project, kind, owner, keys: [...claimed] }); out.errors.push('LLM 调用失败'); break; }
+      if (llm.finishReason === 'length') {
+        releaseClaims({ project, kind, owner, keys: [...claimed] });
+        out.errors.push('本批输出被截断，已保留未处理；下次重试'); break;
+      }
       const parsed = parseJsonRobust(llm.content, false);
       if (!parsed || !Array.isArray(parsed.actions)) {
+        releaseClaims({ project, kind, owner, keys: [...claimed] });
         out.errors.push(`未找到有效 JSON actions 结果（finish=${llm.finishReason || 'n/a'}, chars=${llm.content.length}）`);
         break;
       }
@@ -557,8 +652,14 @@ export async function runDeepReflect(charId: string, limit = 500, project?: stri
       const r = await applyReflectResult(result, charId, project, { allowedSourceIds: new Set(batch.map(x => x.id)), automatic: true });
       if (r.errors.length === 0) {
         okBatches++;
-        deepReflectionCursor(project, batch[batch.length - 1].id);
+        // v1.27: 游标只在写库成功之后推进；推游标与释放租约同一步，崩溃后按证据重放。
+        const last = batch[batch.length - 1];
+        const lastRow = memories.find(m => m.id === last.id);
+        if (lastRow) setCursor(project, kind, { createdAt: lastRow.createdAt, rowid: lastRow.rowid, tag: lastRow.memType });
+        completeClaims({ project, kind, owner, keys: [...claimed] });
         out.processedCount = (out.processedCount || 0) + batch.length;
+      } else {
+        releaseClaims({ project, kind, owner, keys: [...claimed] });
       }
       out.actions += (result.actions || []).length;
       out.applied += r.actionsApplied;
@@ -699,6 +800,90 @@ export interface ConsolidateRunResult {
   receipts?: ReflectReceipt[];
 }
 
+/** v1.28: 整合窗口的轮转游标 —— 每轮取「重要度前 N」+「游标之后的 N 条」，保证全库最终都被轮到。
+ *
+ *  旧实现的「最久 200」是 `ORDER BY COALESCE(updated_at, created_at) ASC LIMIT 200`：
+ *  没有游标 ⇒ 每轮都是同一批最老的行，库里夹在中间的那一大段（活库 1,739 条里的 1,200+）
+ *  永远不会进窗口，也就永远不可能被整合。这里改成 keyset 分页：游标推进，一轮到底后回卷。
+ */
+export interface ConsolidateWindow {
+  mems: any[];
+  nextCursor: { k: string; id: string } | null;
+  wrapped: boolean;
+}
+
+export async function buildConsolidateWindow(
+  project: string,
+  opts: { topN?: number; rotateN?: number; cursor?: { k: string; id: string } | null } = {},
+): Promise<ConsolidateWindow> {
+  const proj = normalizeProject(project);
+  const topN = Number.isFinite(Number(opts.topN)) ? Math.max(0, Number(opts.topN)) : CONSOLIDATE_WINDOW_TOP;
+  const rotateN = Number.isFinite(Number(opts.rotateN)) ? Math.max(0, Number(opts.rotateN)) : CONSOLIDATE_WINDOW_ROTATE;
+  const windowWhere = `is_active = 1 AND project = ? AND (locked IS NULL OR locked = 0)
+        AND COALESCE(tier, 'standard') <> 'critical'
+        AND COALESCE(status, '') <> 'cold'`;
+  const dirs = listMemTypeDirs(proj);
+
+  // ① 重要度前 N（跨库合并后截断）
+  const top: any[] = [];
+  const seenTop = new Set<string>();
+  if (topN > 0) {
+    for (const mt of dirs) {
+      try {
+        const db = DatabaseManager.getInstance(project, mt);
+        const rows = db.prepare(`
+          SELECT id, mem_type, text, created_at, importance, COALESCE(updated_at, created_at) AS k
+          FROM memory WHERE ${windowWhere}
+          ORDER BY importance DESC, created_at DESC LIMIT ?
+        `).all(proj, topN) as any[];
+        for (const r of rows) { if (!seenTop.has(r.id)) { seenTop.add(r.id); top.push(r); } }
+      } catch { /* 单库读不到不影响其它库 */ }
+    }
+    top.sort((a: any, b: any) => (Number(b.importance) || 0) - (Number(a.importance) || 0));
+    top.length = Math.min(top.length, topN);
+  }
+
+  // ② 游标之后的 N 条（keyset 分页：k 相同按 id 排）
+  const exclude = new Set(top.map((m: any) => m.id));
+  const collect = (after: { k: string; id: string } | null, need: number): any[] => {
+    if (need <= 0) return [];
+    const cond = after ? `AND (COALESCE(updated_at, created_at) > ? OR (COALESCE(updated_at, created_at) = ? AND id > ?))` : '';
+    const out: any[] = [];
+    for (const mt of dirs) {
+      try {
+        const db = DatabaseManager.getInstance(project, mt);
+        const rows = db.prepare(`
+          SELECT id, mem_type, text, created_at, importance, COALESCE(updated_at, created_at) AS k
+          FROM memory WHERE ${windowWhere} ${cond}
+          ORDER BY k ASC, id ASC LIMIT ?
+        `).all(proj, ...(after ? [after.k, after.k, after.id] : []), need) as any[];
+        out.push(...rows);
+      } catch { /* 同上 */ }
+    }
+    out.sort((a: any, b: any) => (String(a.k).localeCompare(String(b.k))) || String(a.id).localeCompare(String(b.id)));
+    const picked: any[] = [];
+    for (const r of out) {
+      if (exclude.has(r.id)) continue;
+      exclude.add(r.id);
+      picked.push(r);
+      if (picked.length >= need) break;
+    }
+    return picked;
+  };
+
+  const cursor = opts.cursor ?? null;
+  const rotate = collect(cursor, rotateN);
+  // 到表尾：本轮只给剩下的那一段，nextCursor 置空 → 下一轮从表头重新开始。
+  // 刻意不做"回卷补齐"：补齐会把本轮回卷段的行重复塞进同一轮，去重逻辑和 LLM 输入都会变脏。
+  const wrapped = !!cursor && rotate.length < rotateN;
+  const last = rotate.length ? rotate[rotate.length - 1] : null;
+  return {
+    mems: [...top, ...rotate],
+    nextCursor: wrapped || !last ? null : { k: String(last.k), id: String(last.id) },
+    wrapped,
+  };
+}
+
 /**
  * v1.10: 记忆整合主流程 — 向量预筛 → LLM 整合 → applyReflectActions 原子执行。
  * - EMBED_MODE=none:预筛返回空 → LLM 全量扫兜底
@@ -709,7 +894,7 @@ export async function runConsolidate(
   project?: string,
   threshold?: number,
   limit?: number,
-  opts: { force?: boolean } = {},
+  opts: { force?: boolean; llm?: (system: string, user: string) => Promise<{ content: string; reasoning?: string; finishReason?: string } | null> } = {},
 ): Promise<ConsolidateRunResult> {
   const base: ConsolidateRunResult = { ok: false, scanned: 0, candidates: 0, merged: 0, deleted: 0, kept: 0, actions: 0, applied: 0, errors: [] };
   if (!isReflectConfigured()) {
@@ -726,46 +911,24 @@ export async function runConsolidate(
   // v1.23-fix：两片必须各自保底。原实现把「前 300 + 最久 200」合成一个数组后按 importance
   // 截到 500，结果低分老记忆被整片裁掉 —— 轮转等于没发生。现在先锁 top300，再用"最久 200"
   // 补到 500，保证每轮都有老记忆被轮到。
-  const topSlice: any[] = [];
-  const oldestSlice: any[] = [];
-  const seenTop = new Set<string>();
-  const seenOldest = new Set<string>();
-  const pushRows = (rows: any[], target: any[], seen: Set<string>) => {
-    for (const r of rows) {
-      if (seen.has(r.id)) continue;
-      seen.add(r.id);
-      target.push(r);
-    }
-  };
-  const windowWhere = `is_active = 1 AND project = ? AND (locked IS NULL OR locked = 0)
-        AND COALESCE(tier, 'standard') <> 'critical'
-        AND COALESCE(status, '') <> 'cold'`;
-  for (const mt of listMemTypeDirs(proj)) {
+  // v1.28: 窗口由 buildConsolidateWindow 统一构造（重要度前 N + 游标轮转 N）。
+  // 旧实现在这里内联「重要度 300 + 最久 200」，而候选生成另有一套 `最新 500` 口径 ——
+  // 两套排序不一致，活库实测 48 个候选对里 42 个两端不在同一窗口，白白烧掉 KNN 还被下游拒掉。
+  const statePath0 = path.join(currentMemDir(), `consolidate-state-${safeFilePart(proj)}.json`);
+  let prevCursor: { k: string; id: string } | null = null;
+  try { prevCursor = JSON.parse(fs.readFileSync(statePath0, 'utf8')).windowCursor ?? null; } catch { prevCursor = null; }
+  const win = await buildConsolidateWindow(proj, { cursor: prevCursor });
+  const mems: any[] = win.mems;
+  /** v1.28: 统一的状态持久化入口（游标必须和指纹一起落盘，避免"没看过就跳过"）。 */
+  const persistState = (fp: string, ok: boolean, merged: number, candN: number, next: { k: string; id: string } | null, scannedN: number) => {
     try {
-      const db = DatabaseManager.getInstance(project, mt);
-      pushRows(db.prepare(`
-        SELECT id, mem_type, text, created_at, importance FROM memory
-        WHERE ${windowWhere}
-        ORDER BY importance DESC, created_at DESC
-        LIMIT 300
-      `).all(proj) as any[], topSlice, seenTop);
-      pushRows(db.prepare(`
-        SELECT id, mem_type, text, created_at, importance FROM memory
-        WHERE ${windowWhere}
-        ORDER BY COALESCE(updated_at, created_at) ASC
-        LIMIT 200
-      `).all(proj) as any[], oldestSlice, seenOldest);
-    } catch { /* 单个库读不到不影响其它库 */ }
-  }
-  topSlice.sort((a: any, b: any) => (Number(b.importance) || 0) - (Number(a.importance) || 0));
-  const mems: any[] = topSlice.slice(0, 300);
-  const windowSeen = new Set(mems.map((m: any) => m.id));
-  for (const r of oldestSlice) {
-    if (mems.length >= 500) break;
-    if (windowSeen.has(r.id)) continue;
-    windowSeen.add(r.id);
-    mems.push(r);
-  }
+      fs.mkdirSync(path.dirname(statePath0), { recursive: true });
+      fs.writeFileSync(statePath0, JSON.stringify({
+        fingerprint: fp, at: new Date().toISOString(), ok, merged, scanned: scannedN, candidates: candN,
+        windowCursor: next,
+      }), 'utf8');
+    } catch { /* 状态写失败不影响主流程 */ }
+  };
   const scanned = mems.length;
   if (scanned < 2) {
     return { ...base, ok: true, scanned, skipped: true, errors: ['active 记忆不足 2 条,无需整合'] };
@@ -775,7 +938,9 @@ export async function runConsolidate(
   // 1. 向量预筛(EMBED_MODE=none 返回空 → 全量扫兜底)
   let candidates: SimilarCandidate[] = [];
   if (isEmbedEnabled()) {
-    candidates = await findSimilarCandidates(proj, threshold ?? CONSOLIDATE_SIMILARITY, limit ?? CONSOLIDATE_MAX_PAIRS);
+    // 先定窗口再找候选：候选生成的锚点与邻居都限制在本轮窗口内，
+    // 下面的窗口过滤从此只作为不变式断言（正常应为 0 裁剪）。
+    candidates = await findSimilarCandidates(proj, threshold ?? CONSOLIDATE_SIMILARITY, limit ?? CONSOLIDATE_MAX_PAIRS, { windowIds });
     // v1.23: 候选对必须两端都在本次窗口内 —— 否则模型会拿到窗口外的 id，动作必被
     // `allowedSourceIds` 拒绝（现网 "target is outside the current reflection input" 的根因）。
     const before = candidates.length;
@@ -785,6 +950,8 @@ export async function runConsolidate(
     }
     if (candidates.length === 0) {
       // 有向量但窗口内确实无相似对 → 不再调 LLM,省 token
+      // v1.28: 仍要推进游标，否则这一片窗口会被每轮重复选中、后面的行永远轮不到
+      persistState(`empty:${scanned}:${win.nextCursor?.k ?? '-'}`, true, 0, 0, win.nextCursor, scanned);
       return { ...base, ok: true, scanned, skipped: true, errors: ['无相似候选,无需整合'] };
     }
   }
@@ -832,33 +999,17 @@ export async function runConsolidate(
       : `all:${scanned}`) + '#' + inputMems.map(m => `${m.id}:${m.text || ''}`).join('\u0001')
       + '#' + factRows.map(f => `${f.id}:${f.object}`).join('|'))
     .digest('hex');
-  const statePath = path.join(currentMemDir(), `consolidate-state-${safeFilePart(proj)}.json`);
+  const statePath = statePath0;
   const readState = (): any => { try { return JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { return null; } };
-  const writeState = (ok: boolean, merged: number) => {
-    try {
-      fs.mkdirSync(path.dirname(statePath), { recursive: true });
-      fs.writeFileSync(statePath, JSON.stringify({ fingerprint, at: new Date().toISOString(), ok, merged, scanned, candidates: candidates.length }), 'utf8');
-    } catch { /* 状态写失败不影响主流程 */ }
-  };
+  const writeState = (ok: boolean, merged: number) =>
+    persistState(fingerprint, ok, merged, candidates.length, win.nextCursor, scanned);
   const prevState = readState();
-  if (!force && prevState) {
-    const age = Date.now() - Date.parse(prevState.at);
-    if (Number.isFinite(age) && age >= 0) {
-      const sameInput = prevState.fingerprint === fingerprint;
-      const unchangedTtl = prevState.ok && sameInput ? 7 * 24 * 3600 * 1000 : 0;
-      const floorMs = CONSOLIDATE_MIN_INTERVAL_HOURS * 3600 * 1000;
-      let reason = '';
-      if (unchangedTtl && age < unchangedTtl) {
-        reason = `输入未变（上次 ${(age / 3600000).toFixed(1)}h 前, merged=${prevState.merged ?? 0}）`;
-      } else if (age < floorMs) {
-        reason = `距上次整合 ${(age / 3600000).toFixed(1)}h,未到最小间隔 ${CONSOLIDATE_MIN_INTERVAL_HOURS}h`;
-      }
-      if (reason) {
-        console.error(`[consolidate] 跳过：${reason}`);
-        return { ...base, ok: true, scanned, candidates: candidates.length, skipped: true, errors: [] };
-      }
-    }
+  const decision = force ? { run: true, reason: 'force' } : decideConsolidateRun(prevState, fingerprint, candidates.length);
+  if (!decision.run) {
+    console.error(`[consolidate] 跳过：${decision.reason}`);
+    return { ...base, ok: true, scanned, candidates: candidates.length, skipped: true, errors: [] };
   }
+  if (decision.reason && !force) console.error(`[consolidate] ${decision.reason}`);
 
   const userPrompt = `今天是 ${today}(相对日期转绝对日期时以此为准)。
 请整合以下候选记忆,输出整合 JSON 数组。
@@ -880,7 +1031,9 @@ ${transcript || '无近期对话转录'}`;
   // 每跑一次净增 N 条记忆、merged 永远 0（实测 hermes 一轮写 18 条、lobehub 12 条）。
   // 正确做法：任务永远是"整合"，保真策略只作为约束追加在后面。
   const systemPrompt = buildConsolidationPrompt() + '\n' + reflectionFidelityPrompt(proj);
-  const llm = await callLlm(systemPrompt, userPrompt, undefined, REFLECT_DEEP_MAX_TOKENS);
+  const llm = opts.llm
+    ? await opts.llm(systemPrompt, userPrompt)
+    : await callLlm(systemPrompt, userPrompt, undefined, REFLECT_DEEP_MAX_TOKENS);
   if (!llm) { writeState(false, 0); return { ...base, scanned, candidates: candidates.length, errors: ['LLM 调用失败'] }; }
   if (llm.finishReason === 'length') { writeState(false, 0); return { ...base, scanned, candidates: candidates.length, errors: ['LLM 输出被截断，未应用整合'] }; }
   const parsed = parseJsonRobust(llm.content, false);

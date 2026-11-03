@@ -2,7 +2,7 @@
 
 > **引擎不在这个仓。** 这里装的是把多个 Castalia 记忆体收成一张网的那一层：总线进程（跨库检索 + 成员协商）、总反思（跨库 LLM 整合，落到 `reflect` 总库）、以及一台看全部库的聚合星图。
 
-版本以仓库根 `VERSION` 为准（当前 **1.25.4**）：`npm run build` 先用 `scripts/gen_version.mjs` 把它生成到 `src/version.ts`，`package.json` 的 version 只是包管理元数据。
+版本以仓库根 `VERSION` 为准（当前 **1.27.0**，与 Lite 同版 —— 核心由 `scripts/sync_core.py` 单向同步）：`npm run build` 先用 `scripts/gen_version.mjs` 把它生成到 `src/version.ts`，`package.json` 的 version 只是包管理元数据。
 
 ---
 

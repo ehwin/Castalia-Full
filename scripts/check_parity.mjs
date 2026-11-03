@@ -49,7 +49,7 @@ const PROBES = {
     { file: 'reflectDriver.ts', needles: ["status, '') <> 'cold'"] },
   ],
   '整合闸门与轮转': [
-    { file: 'reflectDriver.ts', needles: ['CONSOLIDATE_MIN_INTERVAL_HOURS', 'fingerprint', 'windowWhere', 'oldestSlice|tailRows'] },
+    { file: 'reflectDriver.ts', needles: ['CONSOLIDATE_MIN_INTERVAL_HOURS', 'fingerprint', 'windowWhere', 'buildConsolidateWindow|oldestSlice|tailRows'] },
   ],
   'invalidate 裁决': [
     { file: 'reflectDriver.ts', needles: ['invalidate', "valid_to"] },

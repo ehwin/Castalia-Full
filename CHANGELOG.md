@@ -3,6 +3,20 @@
 > 本文件记录每次功能/架构变更,供 AIRI 主系统(`主系统`)吸收改进时快速对账。
 > 格式:Keep a Changelog 简化版(Added / Changed / Fixed / Removed)。
 
+## [v1.27.0] — 2026-11-03 核心与 Lite 1.27.0 对齐（Full 不再自带引擎分支）
+### Changed
+- 跑 `scripts/sync_core.py --apply`：28 个核心文件从 `Castalia`（Lite 1.27.0）覆盖，Full 只保留 `index.ts` / `version.ts` / `fedServer.ts` / `reflectAll.ts` / `federation/`。`VERSION` 随核心升到 1.27.0（版本门要求 Lite 与 Full 同版）。
+- 继承 Lite v1.26–v1.28 的记忆体能力：证据/派生边界（`provenance.ts`）、`evidence_key` 幂等、派生行近重复与同证据合并、`simFloor` 检索门槛、`derivedPolicy`、保留期墓碑清理（`retention.ts`）、跨进程游标与租约 claim（`processClaims.ts`）、`CASTALIA_DEBUG=1` 降级日志出口（`log.ts`）。
+- `check_parity.mjs`：整合窗口轮转探针接受 `buildConsolidateWindow`（Lite v1.28 重构后的入口），否则 lite/full 都会被误判为缺失。
+
+### Fixed
+- 修掉 Full 落后 Lite 两个版本的旧实现：`store.ts` 无 evidence 幂等与派生去重、`search.ts` 无 simFloor/derivedPolicy、`reflectDriver.ts` 用 id 字符串做轮转游标。
+
+### Verified
+- `tsc -p tsconfig.build.json` 0 错；`check_parity.mjs --strict` `ok=true`（10 项，anima 参考列 1 项缺）
+- `regression_engine` 26 / `regression_context` 5 / `regression_cjk_recall` 9 / `reflect_incremental` 17 全通过
+- MCP 端到端：`dist/index.js` 34 个工具、写入→检索→列表闭合；`dist/fedServer.js` 成员 1 / 命中 1 / `errors: []`
+
 ## [v1.25.0] — 2026-10-26 模型与维度可配(换嵌入模型不再改源码) + 配置 BOM 容错
 
 ### Added
