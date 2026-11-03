@@ -10,7 +10,7 @@
  * 会话:按端点缓存 mcp-session-id(Streamable HTTP 要求先 initialize);
  * 会话失效(换桥/重启)时自动丢弃并重新握手一次。
  */
-import type { FedHit, FedMemberInfo, FedProvider } from './types.js';
+import type { FedHit, FedMemberInfo, FedProvider, FedSearchOutcome } from './types.js';
 import { SERVER_VERSION } from '../env.js';
 
 export interface McpHttpOptions {
@@ -147,36 +147,68 @@ export class McpHttpProvider implements FedProvider {
     return sid;
   }
 
-  /** 调一个远端工具,返回 result 对象(失败返回 null) */
+  /**
+   * 调一个远端工具。失败一律抛出带原因的错误 —— 不再返回 null。
+   *
+   * 返回 null 会让调用方分不清「没调到」和「调到了、结果为空」，而 MCP 规范里
+   * 工具级失败是 `result.isError = true`（JSON-RPC 外层仍是成功），只判外层
+   * `json.error` 会把这类失败当成“在线、零命中”。
+   */
   private async callTool(name: string, args: any, retry = true): Promise<any | null> {
     let sid = await this.handshake();
-    if (!sid) return null;
+    if (!sid) throw new Error(`成员不可达：握手失败 (${this.endpoint})`);
     const body = { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } };
     let r = await this.rpc(body, sid);
-    const failed = !r.ok || r.json?.error;
-    if (failed && retry) {
+    if (this.failureOf(r, name) && retry) {
       // 会话可能已被对端丢弃(桥重启)→ 重新握手一次
       sessions.delete(this.endpoint);
       sid = await this.handshake();
-      if (!sid) return null;
+      if (!sid) throw new Error(`成员不可达：重新握手失败 (${this.endpoint})`);
       r = await this.rpc(body, sid);
-      if (!r.ok || r.json?.error) return null;
     }
+    const failure = this.failureOf(r, name);
+    if (failure) throw new Error(failure);
     return r.json?.result ?? null;
   }
 
-  /** 把 MCP tools/call 的返回映射成联邦命中 */
-  private mapHits(result: any): FedHit[] {
-    if (!result) return [];
+  /** 一次 tools/call 的失败原因（HTTP / JSON-RPC / 工具级 isError 都算）。成功返回 null。 */
+  private failureOf(r: { ok: boolean; status: number; json: any }, name: string): string | null {
+    if (!r.ok) return `HTTP ${r.status} (${this.endpoint})`;
+    if (r.json?.error) {
+      const { code, message } = r.json.error;
+      return `JSON-RPC ${code ?? ''} ${message ?? 'error'} (${this.endpoint})`;
+    }
+    const result = r.json?.result;
+    if (result?.isError === true) {
+      const text = Array.isArray(result.content)
+        ? result.content.filter((c: any) => c?.type === 'text').map((c: any) => c.text).join(' ').slice(0, 300)
+        : '';
+      return `远端工具 ${name} 报错：${text || 'isError=true'} (${this.endpoint})`;
+    }
+    return null;
+  }
+
+  /**
+   * 把 MCP tools/call 的返回映射成联邦命中。
+   * 形状不对（没有 results 数组 / 文本不是 JSON / 显式 ok:false）返回 null，
+   * 让调用方按失败处理 —— 只有确认是 memory_search 的返回，空数组才算“零命中”。
+   */
+  private mapHits(result: any): FedHit[] | null {
+    if (!result) return null;
     let payload: any = result.structuredContent ?? null;
     if (!payload) {
       const text = Array.isArray(result.content)
         ? result.content.filter((c: any) => c?.type === 'text').map((c: any) => c.text).join('')
         : '';
-      if (!text) return [];
-      try { payload = JSON.parse(text); } catch { return []; }
+      if (!text) return null;
+      try { payload = JSON.parse(text); } catch { return null; }
     }
-    const rows: any[] = Array.isArray(payload?.results) ? payload.results : [];
+    if (payload && typeof payload === 'object' && payload.ok === false) {
+      const msg = payload.error?.message ?? payload.error ?? 'member returned ok:false';
+      throw new Error(`远端 ${this.id} 返回失败：${String(msg).slice(0, 200)}`);
+    }
+    const rows: any[] | null = Array.isArray(payload?.results) ? payload.results : null;
+    if (!rows) return null;
     return rows.map(r => ({
       instance: this.id,
       project: String(r.project ?? 'default'),
@@ -224,13 +256,14 @@ export class McpHttpProvider implements FedProvider {
     }
   }
 
-  async search(query: string, topK: number): Promise<FedHit[]> {
-    // 失败一律上报(由聚合层收集进 errors),不静默返回空 —— 静默失败会让
-    // "某个成员掉线"看起来像"确实没有命中",这是运维上最坑的一种假象。
+  async search(query: string, topK: number): Promise<FedSearchOutcome> {
+    // 失败一律抛出/写进 errors，由聚合层收集 —— 静默返回空会让
+    // “某个成员掉线”看起来像“确实没有命中”，这是运维上最坑的一种假象。
     const result = await this.callTool(this.tool, { query, topK });
-    if (result === null) {
-      throw new Error(`远端无响应或返回错误 (${this.endpoint}, tool=${this.tool})`);
+    const hits = this.mapHits(result);
+    if (hits === null) {
+      throw new Error(`无法解析 ${this.tool} 的返回（缺 results 数组或不是 JSON）(${this.endpoint})`);
     }
-    return this.mapHits(result);
+    return { hits, errors: [] };
   }
 }

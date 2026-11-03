@@ -11,10 +11,12 @@
 
 ### Fixed
 - 修掉 Full 落后 Lite 两个版本的旧实现：`store.ts` 无 evidence 幂等与派生去重、`search.ts` 无 simFloor/derivedPolicy、`reflectDriver.ts` 用 id 字符串做轮转游标。
+- **联邦聚合不再把失败说成“零命中”**（`federation/`）：`mcp-http` 现在识别 MCP 工具级 `result.isError`（JSON-RPC 外层仍是成功）、拒绝无法解析的返回体、`ok:false` 记失败；`local-dir` 在目录不存在/不可读时报错，单库损坏进 `errors`（此前只写 console）。成员检索契约从 `FedHit[]` 改为 `{ hits, errors }`，`fedSearchAll` 统一汇总进 `memory_search_all.errors`。
+- `fedTextSearch` 保留历史签名（全库不可读时抛错），新增 `fedTextSearchDetailed` 供需要区分“没查成”的调用方使用。
 
 ### Verified
 - `tsc -p tsconfig.build.json` 0 错；`check_parity.mjs --strict` `ok=true`（10 项，anima 参考列 1 项缺）
-- `regression_engine` 26 / `regression_context` 5 / `regression_cjk_recall` 9 / `reflect_incremental` 17 全通过
+- `regression_engine` 26 / `regression_context` 5 / `regression_cjk_recall` 9 / `reflect_incremental` 17 / **`regression_federation` 12** 全通过
 - MCP 端到端：`dist/index.js` 34 个工具、写入→检索→列表闭合；`dist/fedServer.js` 成员 1 / 命中 1 / `errors: []`
 
 ## [v1.25.0] — 2026-10-26 模型与维度可配(换嵌入模型不再改源码) + 配置 BOM 容错

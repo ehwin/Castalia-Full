@@ -118,7 +118,7 @@ def build():
 def tests():
     results = {}
     # Full 侧：总反思（reflect_all 的落点）+ 总线面聚合（memory_context/index/context_get 跨库）
-    for script in ("regression_reflection.mjs", "regression_context.mjs", "regression_engine.mjs"):
+    for script in ("regression_reflection.mjs", "regression_context.mjs", "regression_engine.mjs", "regression_federation.mjs"):
         r = last_json(run([NODE, f"scripts/{script}", "."], FULL))
         if not r or not r.get("ok"):
             fail(f"Full {script} 失败: {r}")

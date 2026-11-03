@@ -15,7 +15,7 @@ import type { FedHit, FedLibrary, FedMemberInfo, FedProvider } from './types.js'
 
 export type { FedHit, FedLibrary, FedMemberInfo, FedProvider, FedMemberConfig } from './types.js';
 export { buildProviders, parseMemberConfigs, normalizeMember } from './registry.js';
-export { fedTextSearch, scanLibraries, LocalDirProvider } from './localDir.js';
+export { fedTextSearch, fedTextSearchDetailed, scanLibraries, LocalDirProvider } from './localDir.js';
 export { McpHttpProvider } from './mcpHttp.js';
 
 /**
@@ -37,7 +37,10 @@ export async function fedSearchAll(
   const errors: string[] = [];
   const settled = await Promise.all(providers.map(async p => {
     try {
-      return await p.search(query, topK);
+      const outcome = await p.search(query, topK);
+      // 成员内部的部分失败（单库损坏、工具 isError）也要进 errors，不能只留 console
+      for (const e of outcome.errors ?? []) errors.push(`[${p.id}] ${e}`);
+      return outcome.hits ?? [];
     } catch (e: any) {
       errors.push(`[${p.id}] ${e?.message ?? String(e)}`);
       return [] as FedHit[];

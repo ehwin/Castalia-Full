@@ -11,7 +11,7 @@
  */
 import { buildProviders } from './registry.js';
 export { buildProviders, parseMemberConfigs, normalizeMember } from './registry.js';
-export { fedTextSearch, scanLibraries, LocalDirProvider } from './localDir.js';
+export { fedTextSearch, fedTextSearchDetailed, scanLibraries, LocalDirProvider } from './localDir.js';
 export { McpHttpProvider } from './mcpHttp.js';
 /**
  * 并发检索所有可达成员,合并去重排序。
@@ -26,7 +26,11 @@ export async function fedSearchAll(ownDir, query, topK, env = process.env, membe
     const errors = [];
     const settled = await Promise.all(providers.map(async (p) => {
         try {
-            return await p.search(query, topK);
+            const outcome = await p.search(query, topK);
+            // 成员内部的部分失败（单库损坏、工具 isError）也要进 errors，不能只留 console
+            for (const e of outcome.errors ?? [])
+                errors.push(`[${p.id}] ${e}`);
+            return outcome.hits ?? [];
         }
         catch (e) {
             errors.push(`[${p.id}] ${e?.message ?? String(e)}`);

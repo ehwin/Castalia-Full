@@ -9,7 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import type { FedHit, FedLibrary, FedMemberInfo, FedProvider } from './types.js';
+import type { FedHit, FedLibrary, FedMemberInfo, FedProvider, FedSearchOutcome } from './types.js';
 
 /** 扫描一个目录,列出其中所有标准结构的记忆库 */
 export function scanLibraries(dir: string, instance: string): FedLibrary[] {
@@ -59,7 +59,7 @@ export function scanLibraries(dir: string, instance: string): FedLibrary[] {
  * 中文长句整句子串匹配;空格/标点分隔多词时 OR 匹配、命中比例计分。
  * 只读打开库文件,逐库独立 try/catch,单库损坏不影响整体。
  */
-export function fedTextSearch(libs: FedLibrary[], query: string, topK: number): FedHit[] {
+export function fedTextSearchDetailed(libs: FedLibrary[], query: string, topK: number): { hits: FedHit[]; failures: string[] } {
   const limit = Math.min(50, Math.max(1, Math.floor(Number(topK) || 5)));
   const trimmed = String(query || '').trim();
   const terms = trimmed.split(/[\s,，。！？、；：]+/).filter((t: string) => t.trim().length >= 2);
@@ -67,7 +67,7 @@ export function fedTextSearch(libs: FedLibrary[], query: string, topK: number): 
   const effectiveTerms = terms.length ? terms : (trimmed ? [trimmed] : []);
   const escapeLike = (t: string) => t.replace(/[\\%_]/g, m => '\\' + m);
   const hits: FedHit[] = [];
-  let failures = 0;
+  const failures: string[] = [];
   for (const lib of libs) {
     let db: Database.Database | null = null;
     try {
@@ -94,18 +94,28 @@ export function fedTextSearch(libs: FedLibrary[], query: string, topK: number): 
         });
       }
     } catch (e: any) {
-      failures++;
-      console.error(`[federation] 读取失败 ${lib.instance}/${lib.project}${lib.memType ? '/' + lib.memType : ''}: ${e.message}`);
+      const where = `${lib.instance}/${lib.project}${lib.memType ? '/' + lib.memType : ''}`;
+      failures.push(`${where}: ${e?.message ?? String(e)}`);
+      console.error(`[federation] 读取失败 ${where}: ${e?.message ?? String(e)}`);
     } finally {
       if (db) db.close();
     }
   }
-  // 全部库都打不开 = 成员掉线，明确报错而不是返回“没有命中”
-  if (libs.length > 0 && failures === libs.length) {
-    throw new Error(`member ${libs[0]?.instance || '?'}: 所有库均不可读（${failures}/${libs.length}）`);
-  }
   hits.sort((a, b) => (b.score - a.score) || String(b.createdAt ?? '').localeCompare(String(a.createdAt ?? '')));
-  return hits.slice(0, Math.max(10, limit * Math.max(1, libs.length)));
+  return { hits: hits.slice(0, Math.max(10, limit * Math.max(1, libs.length))), failures };
+}
+
+/**
+ * 兼容入口：只返回命中。
+ * 全部库都读不出来时抛错（历史行为）；部分失败会被吞掉 —— 需要区分“没查成”的调用方用
+ * fedTextSearchDetailed 或 provider.search()。
+ */
+export function fedTextSearch(libs: FedLibrary[], query: string, topK: number): FedHit[] {
+  const { hits, failures } = fedTextSearchDetailed(libs, query, topK);
+  if (libs.length > 0 && failures.length === libs.length) {
+    throw new Error(`member ${libs[0]?.instance || '?'}: 所有库均不可读（${failures.length}/${libs.length}）`);
+  }
+  return hits;
 }
 
 /** 统计一个库里的活跃记忆数(用于 describe;失败返回 null) */
@@ -179,8 +189,14 @@ export class LocalDirProvider implements FedProvider {
     }
   }
 
-  async search(query: string, topK: number): Promise<FedHit[]> {
-    return fedTextSearch(this.libraries(), query, topK)
-      .map(h => ({ ...h, member: this.id }));
+  async search(query: string, topK: number): Promise<FedSearchOutcome> {
+    // 目录不存在/不可读 ≠ 空库：“没有库可查”必须报出来，否则成员会假装“在线、零命中”。
+    let isDir = false;
+    try { isDir = fs.statSync(this.dir).isDirectory(); } catch { isDir = false; }
+    if (!isDir) return { hits: [], errors: [`目录不存在或不可读：${this.dir}`] };
+    const libs = this.libraries();
+    if (libs.length === 0) return { hits: [], errors: [] };   // 新建/空库目录：不是故障
+    const { hits, failures } = fedTextSearchDetailed(libs, query, topK);
+    return { hits: hits.map(h => ({ ...h, member: this.id })), errors: failures };
   }
 }

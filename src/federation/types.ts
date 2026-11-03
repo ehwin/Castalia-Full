@@ -66,6 +66,13 @@ export interface FedMemberInfo {
   error?: string;
 }
 
+/** 一次成员检索的结果：命中 + 该成员内部的失败（工具报错、单库不可读、返回体无法解析） */
+export interface FedSearchOutcome {
+  hits: FedHit[];
+  /** 该成员在本次检索中遇到的问题；空数组 = 正常（零命中也是正常） */
+  errors: string[];
+}
+
 /**
  * 联邦成员 provider。
  * 实现类只需保证 search() 与 available();libraries() 仅对能直读文件的成员有意义。
@@ -84,8 +91,12 @@ export interface FedProvider {
   /** 自我描述:变体、能力、规模。失败不抛异常,返回 ok=false + error */
   describe(): Promise<FedMemberInfo>;
 
-  /** 检索:失败返回空数组(不抛),由聚合层汇总 */
-  search(query: string, topK: number): Promise<FedHit[]>;
+  /**
+   * 检索：必须区分「没有命中」与「没查成」。
+   * 失败（工具 isError、目录不可读、返回体无法解析）写进 errors，不要返回空数组了事 ——
+   * 空数组会被上层当成“这个成员确实没有这条记忆”。
+   */
+  search(query: string, topK: number): Promise<FedSearchOutcome>;
 
   /**
    * 列出可直读的库文件。只有 local-dir 类成员实现它;
