@@ -61,9 +61,10 @@ export function scanLibraries(dir, instance) {
  * 中文长句整句子串匹配;空格/标点分隔多词时 OR 匹配、命中比例计分。
  * 只读打开库文件,逐库独立 try/catch,单库损坏不影响整体。
  */
-export function fedTextSearchDetailed(libs, query, topK) {
+export function fedTextSearchDetailed(libs, query, topK, school) {
     const limit = Math.min(50, Math.max(1, Math.floor(Number(topK) || 5)));
     const trimmed = String(query || '').trim();
+    const schoolFilter = String(school || '').trim();
     const terms = trimmed.split(/[\s,，。！？、；：]+/).filter((t) => t.trim().length >= 2);
     // 单字/纯标点：整串当子串查，而不是退化成"各库最新 N 条"
     const effectiveTerms = terms.length ? terms : (trimmed ? [trimmed] : []);
@@ -74,13 +75,23 @@ export function fedTextSearchDetailed(libs, query, topK) {
         let db = null;
         try {
             db = new Database(lib.file, { readonly: true, fileMustExist: true });
+            // school 是“典籍来源派别”，只排除明确标了别派的行；没有 school 的经验/复盘
+            // 命中必须保留，否则按 school 过滤会把同派别案例整库排除。2026-11-18 链路复查修正。
+            const applySchool = !!schoolFilter;
             let rows = [];
             if (effectiveTerms.length === 0) {
-                rows = db.prepare("SELECT id, text, created_at FROM memory WHERE is_active = 1 AND COALESCE(status, '') <> 'superseded' ORDER BY created_at DESC LIMIT ?").all(limit);
+                rows = applySchool
+                    ? db.prepare("SELECT id, text, created_at, json_extract(metadata, '$.school') AS school FROM memory WHERE project = ? AND is_active = 1 AND COALESCE(status, '') <> 'superseded' AND (json_extract(metadata, '$.school') IS NULL OR json_extract(metadata, '$.school') = ?) ORDER BY created_at DESC LIMIT ?").all(lib.project, schoolFilter, limit)
+                    : db.prepare("SELECT id, text, created_at FROM memory WHERE is_active = 1 AND COALESCE(status, '') <> 'superseded' ORDER BY created_at DESC LIMIT ?").all(limit);
             }
             else {
                 const conds = effectiveTerms.map(() => "m.text LIKE ? ESCAPE '\\'").join(' OR ');
-                rows = db.prepare(`SELECT m.id, m.text, m.created_at FROM memory m WHERE m.is_active = 1 AND COALESCE(m.status, '') <> 'superseded' AND (${conds}) ORDER BY m.created_at DESC LIMIT ?`).all(...effectiveTerms.map(t => `%${escapeLike(t)}%`), limit);
+                const schoolClause = applySchool
+                    ? " AND m.project = ? AND (json_extract(m.metadata, '$.school') IS NULL OR json_extract(m.metadata, '$.school') = ?)"
+                    : '';
+                const selectedSchool = applySchool ? ", json_extract(m.metadata, '$.school') AS school" : '';
+                const params = [...effectiveTerms.map(t => `%${escapeLike(t)}%`), ...(applySchool ? [lib.project, schoolFilter] : []), limit];
+                rows = db.prepare(`SELECT m.id, m.text, m.created_at${selectedSchool} FROM memory m WHERE m.is_active = 1 AND COALESCE(m.status, '') <> 'superseded' AND (${conds})${schoolClause} ORDER BY m.created_at DESC LIMIT ?`).all(...params);
             }
             for (const r of rows) {
                 const hitCount = effectiveTerms.filter(t => String(r.text).includes(t)).length;
@@ -92,6 +103,7 @@ export function fedTextSearchDetailed(libs, query, topK) {
                     text: String(r.text).length > 200 ? String(r.text).slice(0, 200) + '…' : String(r.text),
                     score: effectiveTerms.length > 0 ? Math.round((hitCount / effectiveTerms.length) * 1000) / 1000 : 0.1,
                     createdAt: r.created_at ?? null,
+                    ...(typeof r.school === 'string' ? { school: r.school } : {}),
                 });
             }
         }
@@ -113,8 +125,8 @@ export function fedTextSearchDetailed(libs, query, topK) {
  * 全部库都读不出来时抛错（历史行为）；部分失败会被吞掉 —— 需要区分“没查成”的调用方用
  * fedTextSearchDetailed 或 provider.search()。
  */
-export function fedTextSearch(libs, query, topK) {
-    const { hits, failures } = fedTextSearchDetailed(libs, query, topK);
+export function fedTextSearch(libs, query, topK, school) {
+    const { hits, failures } = fedTextSearchDetailed(libs, query, topK, school);
     if (libs.length > 0 && failures.length === libs.length) {
         throw new Error(`member ${libs[0]?.instance || '?'}: 所有库均不可读（${failures.length}/${libs.length}）`);
     }
@@ -187,7 +199,7 @@ export class LocalDirProvider {
             return { ...base, error: e?.message ?? String(e) };
         }
     }
-    async search(query, topK) {
+    async search(query, topK, school) {
         // 目录不存在/不可读 ≠ 空库：“没有库可查”必须报出来，否则成员会假装“在线、零命中”。
         let isDir = false;
         try {
@@ -201,7 +213,7 @@ export class LocalDirProvider {
         const libs = this.libraries();
         if (libs.length === 0)
             return { hits: [], errors: [] }; // 新建/空库目录：不是故障
-        const { hits, failures } = fedTextSearchDetailed(libs, query, topK);
+        const { hits, failures } = fedTextSearchDetailed(libs, query, topK, school);
         return { hits: hits.map(h => ({ ...h, member: this.id })), errors: failures };
     }
 }

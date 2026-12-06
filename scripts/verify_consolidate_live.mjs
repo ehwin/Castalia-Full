@@ -12,7 +12,7 @@ if (!bank) { console.error('need bank dir'); process.exit(2); }
 // v1.23.2-fix: 本脚本会真实跑一次强制整合（消耗 LLM、改数据）。
 // 默认拒绝线上 memory-banks 路径，必须显式 --allow-live 才放行，避免照 diag 的习惯误跑线上库。
 const resolvedBank = path.resolve(bank);
-const liveRoot = path.resolve('D:/AI/castalia/memory-banks');
+const liveRoot = path.resolve(process.env.CASTALIA_BANK_ROOT || 'memory-banks');
 const isLive = resolvedBank === liveRoot || resolvedBank.startsWith(liveRoot + path.sep);
 if (isLive && !process.argv.includes('--allow-live')) {
   console.error(`拒绝在线上库上运行：${resolvedBank}\n真要对线上跑请显式加 --allow-live（会真实合并/软删并消耗 LLM）`);

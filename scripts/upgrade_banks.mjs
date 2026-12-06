@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 
-const ROOT = process.env.CASTALIA_BANKS || 'D:/AI/castalia/memory-banks';
+const ROOT = process.env.CASTALIA_BANKS || process.env.CASTALIA_BANK_ROOT || 'memory-banks';
 const APPLY = process.argv.includes('--apply');
 const MEM_TYPES = ['general', 'user', 'feedback', 'project', 'reference'];
 

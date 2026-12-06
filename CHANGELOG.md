@@ -3,6 +3,12 @@
 > 本文件记录每次功能/架构变更,供 AIRI 主系统(`主系统`)吸收改进时快速对账。
 > 格式:Keep a Changelog 简化版(Added / Changed / Fixed / Removed)。
 
+**English summary.** This file records every functional and architectural change,
+kept for downstream systems that absorb improvements from this repo. It follows a
+simplified Keep a Changelog format (Added / Changed / Fixed / Removed). Entries are
+written in Chinese; the version number, dates and module names are the stable keys
+to search on. See [README.md](README.md) for the English overview.
+
 ## [v1.27.0] — 2026-11-03 核心与 Lite 1.27.0 对齐（Full 不再自带引擎分支）
 ### Changed
 - 跑 `scripts/sync_core.py --apply`：28 个核心文件从 `Castalia`（Lite 1.27.0）覆盖，Full 只保留 `index.ts` / `version.ts` / `fedServer.ts` / `reflectAll.ts` / `federation/`。`VERSION` 随核心升到 1.27.0（版本门要求 Lite 与 Full 同版）。

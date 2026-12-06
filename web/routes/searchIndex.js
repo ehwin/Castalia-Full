@@ -14,7 +14,7 @@ import path from 'path';
 import { getAggregateDirs } from './lib.js';
 
 /** 索引文件位置:显式 env > 各 member bank 的共同父目录(memory-banks)/.search-index.sqlite > 兜底
- *  不能写死 D:/AI —— 这台机器同时有 D:/system/AIRI 那套平行栈,写死会让那边必然退回 fan-out。 */
+ *  不能写死绝对路径 —— 同一台机器可能并存多套平行栈,写死会让其它栈退回 fan-out。 */
 function resolveIndexFile() {
   if (process.env.SEARCH_INDEX_FILE) return process.env.SEARCH_INDEX_FILE;
   // 从每个 member 目录往上找 4 层:谁旁边已经有 .search-index.sqlite 就用谁;
@@ -35,7 +35,7 @@ function resolveIndexFile() {
   for (const c of cands) { try { if (existsSync(c)) return c; } catch { /* ignore */ } }
   const mb = [...cands].find(c => /memory-banks[\/]\.search-index\.sqlite$/.test(c));
   if (mb) return mb;
-  return path.join(process.env.CASTALIA_BANK_ROOT || 'D:/castalia/memory-banks', '.search-index.sqlite');
+  return path.join(process.env.CASTALIA_BANK_ROOT || path.join(process.cwd(), 'memory-banks'), '.search-index.sqlite');
 }
 
 let INDEX_FILE = resolveIndexFile();
@@ -76,7 +76,7 @@ export function refreshIndexAsync() {
   const builder = resolveBuilder();
   if (!builder) return;
   _builderRunning = true;
-  // 把 bank 根与索引路径显式传给子进程:两个平行栈(D:\castalia / D:\system\AIRI)各建各的,
+  // 把 bank 根与索引路径显式传给子进程:多个平行栈各建各的,
   // 不能靠脚本里的默认值去猜。
   const env = { ...process.env, CASTALIA_BANK_ROOT: path.dirname(resolveIndexFile()), SEARCH_INDEX_FILE: resolveIndexFile() };
   execFile(NODE, [builder], { cwd: path.dirname(builder), env, timeout: 120000 }, (err) => {

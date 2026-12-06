@@ -17,7 +17,7 @@ export { McpHttpProvider } from './mcpHttp.js';
  * 并发检索所有可达成员,合并去重排序。
  * 单成员失败(目录坏了 / 端点不通)只记录不抛出 —— 联邦永远"尽力而为"。
  */
-export async function fedSearchAll(ownDir, query, topK, env = process.env, memberIds) {
+export async function fedSearchAll(ownDir, query, topK, env = process.env, memberIds, school) {
     let providers = buildProviders(ownDir, env);
     if (memberIds && memberIds.length > 0) {
         const want = new Set(memberIds);
@@ -26,7 +26,7 @@ export async function fedSearchAll(ownDir, query, topK, env = process.env, membe
     const errors = [];
     const settled = await Promise.all(providers.map(async (p) => {
         try {
-            const outcome = await p.search(query, topK);
+            const outcome = await p.search(query, topK, school?.trim() || undefined);
             // 成员内部的部分失败（单库损坏、工具 isError）也要进 errors，不能只留 console
             for (const e of outcome.errors ?? [])
                 errors.push(`[${p.id}] ${e}`);

@@ -289,7 +289,7 @@ export function healVecOrphans(db) {
     return healed;
 }
 /** memory 目录:env MEMORY_DB_DIR 或 <cwd>/memory/ */
-function memDir() {
+export function memDir() {
     const dir = process.env.MEMORY_DB_DIR;
     return dir && dir.trim().length > 0 ? dir.trim() : path.join(process.cwd(), 'memory');
 }
@@ -579,6 +579,12 @@ export function initProjectSchema(db) {
     }
     try {
         db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_project ON memory(project, is_active)`);
+    }
+    catch (_e) {
+        debugCatch('db:ddl', _e);
+    }
+    try {
+        db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_text_norm ON memory(project, LOWER(TRIM(text)))`);
     }
     catch (_e) {
         debugCatch('db:ddl', _e);
@@ -924,6 +930,17 @@ export function initProjectSchema(db) {
       END`);
             // 建表后立刻用现有行回填（外部内容表的一次性 rebuild）
             db.exec(`INSERT INTO memory_fts(memory_fts) VALUES('rebuild')`);
+        }
+        else {
+            try {
+                const ftsHas = db.prepare('SELECT 1 FROM memory_fts LIMIT 1').get();
+                if (!ftsHas) {
+                    const memHas = db.prepare('SELECT 1 FROM memory LIMIT 1').get();
+                    if (memHas)
+                        db.exec(`INSERT INTO memory_fts(memory_fts) VALUES('rebuild')`);
+                }
+            }
+            catch { /* 旧库缺表结构时忽略 */ }
         }
     }
     catch (e) {

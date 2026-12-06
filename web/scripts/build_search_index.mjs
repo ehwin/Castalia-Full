@@ -18,12 +18,12 @@ import * as sqliteVec from 'sqlite-vec';
 import fs from 'node:fs';
 import path from 'node:path';
 
-/** bank 根:env 优先;否则按 新部署根(D:/castalia) → 旧仓根 的顺序取第一个存在的 */
+/** bank 根:env 优先;否则按 部署根 → 仓内 memory-banks 的顺序取第一个存在的 */
 function defaultBankRoot() {
-  for (const c of (process.env.CASTALIA_BANK_ROOT && [process.env.CASTALIA_BANK_ROOT]) || ['D:/castalia/memory-banks', 'D:/AI/castalia/memory-banks', 'D:/system/AIRI/castalia/memory-banks']) {
+  for (const c of (process.env.CASTALIA_BANK_ROOT && [process.env.CASTALIA_BANK_ROOT]) || ['memory-banks', path.join('..', 'memory-banks')]) {
     try { if (fs.existsSync(c)) return c; } catch { /* ignore */ }
   }
-  return 'D:/castalia/memory-banks';
+  return 'memory-banks';
 }
 const ROOT = defaultBankRoot();
 const OUT = process.env.SEARCH_INDEX_FILE || path.join(ROOT, '.search-index.sqlite');

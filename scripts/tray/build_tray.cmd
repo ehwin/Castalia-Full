@@ -8,7 +8,7 @@ rem  真正代码从磁盘加载,改完重启托盘即可生效。
 rem ============================================================
 setlocal
 set "PY=%CASTALIA_BUILD_PY%"
-if not defined PY set "PY=C:\Users\1\AppData\Local\Programs\Python\Python313\python.exe"
+if not defined PY set "PY=python.exe"
 if not exist "%PY%" exit /b 2
 "%PY%" -m PyInstaller --version >nul 2>&1
 if errorlevel 1 exit /b 2
@@ -29,5 +29,5 @@ if errorlevel 1 exit /b 1
 echo Build ready: %CD%\build-staging\Castalia
 echo Close Castalia services before replacing the working host directory.
 echo.
-echo 输出: D:\castalia\run\Castalia\Castalia\Castalia.exe
+echo 输出: %~dp0..\..\Castalia\Castalia.exe
 exit /b 0

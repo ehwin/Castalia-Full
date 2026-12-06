@@ -1,7 +1,7 @@
 """汇总桥梁日志里的 [llm] 用量行，按天/模型/通道出账单。
 
 用法:
-    py scripts/llm_usage.py                # 默认读 D:/AI/castalia/run/Castalia/scripts/bridge-*.log
+    py scripts/llm_usage.py                # 默认读 <RUN_ROOT>/Castalia/scripts/bridge-*.log
     py scripts/llm_usage.py --days 7       # 只看最近 7 天
     py scripts/llm_usage.py --log-dir <dir>
 
@@ -15,7 +15,7 @@ import os
 import re
 import sys
 
-DEFAULT_LOG_DIR = r"D:\AI\castalia\run\Castalia\scripts"
+DEFAULT_LOG_DIR = os.environ.get("CASTALIA_LOG_DIR", "scripts")
 LINE = re.compile(
     r"\[llm\] (?:ts=(?P<ts>\S+) )?channel=(?P<channel>\S+) model=(?P<model>\S+) "
     r"prompt=(?P<prompt>\d+|\?) completion=(?P<completion>\d+|\?) reasoning=(?P<reasoning>\d+) "

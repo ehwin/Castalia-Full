@@ -44,14 +44,15 @@ function err(msg, code = 'ERROR') {
         isError: true,
     };
 }
-server.tool('memory_search_all', 'Federation search (read-only): search across every configured member — same-machine library dirs (local-dir) and remote MCP endpoints (mcp-http). Members are declared by FEDERATION_MEMBERS or legacy FEDERATION_DIRS. Explicit semantics: results are not merged with any local engine logic; the caller decides interop policy. Each hit carries instance/member/project. Per-member failures are reported in `errors` instead of being silently dropped.', {
+server.tool('memory_search_all', 'Federation search (read-only): search across configured members. Optional school applies an exact canonical source-school filter: hits explicitly tagged with a different school are excluded; untagged experience/case hits are kept (they carry no source school). Each hit carries instance/member/project, and per-member failures are reported in errors.', {
     query: z.string().describe('Query text'),
     topK: z.number().optional().describe('Max results per member (default 5)'),
     members: z.array(z.string()).optional().describe('Restrict to these member ids (default: all)'),
+    school: z.string().trim().min(1).optional().describe('Exact canonical source school; excludes untagged hits when set'),
 }, async (args) => {
     try {
         const topK = Math.min(50, Math.max(1, Math.floor(Number(args.topK ?? 5)) || 5));
-        const { hits, members, errors } = await fedSearchAll(OWN_DIR, args.query, topK, process.env, args.members);
+        const { hits, members, errors } = await fedSearchAll(OWN_DIR, args.query, topK, process.env, args.members, args.school);
         return ok({
             op: 'memory_search_all',
             query: args.query,
@@ -62,6 +63,7 @@ server.tool('memory_search_all', 'Federation search (read-only): search across e
                 member: h.member,
                 project: h.project,
                 memType: h.memType,
+                school: h.school,
                 id: h.id,
                 text: h.text,
                 score: h.score,

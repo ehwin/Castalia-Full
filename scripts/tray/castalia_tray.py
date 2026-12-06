@@ -1897,7 +1897,7 @@ def mtk_port():
 
 
 def mtk_exe():
-    return mtk_cfg().get("exe") or r"<MTK_HOME>/MTK.exe"
+    return mtk_cfg().get("exe") or os.path.join(os.environ.get("MTK_HOME", "MTK"), "MTK.exe")
 
 
 def mtk_installed():
@@ -2255,7 +2255,7 @@ def run_maintenance(cmd, label, confirm=None):
 
 
 def open_ledger(icon=None, item=None):
-    for p in (os.path.join(BASE, "..", "FUSION-老部署-20261028.md"), "<CASTALIA_HOME>/FUSION-老部署-20261028.md"):
+    for p in (os.path.join(BASE, "..", "FUSION-老部署-20261028.md"), os.path.join(BASE, "..", "FUSION-部署记录.md")):
         if os.path.exists(p):
             try:
                 os.startfile(p)

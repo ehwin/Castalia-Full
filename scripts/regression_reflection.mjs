@@ -114,7 +114,7 @@ try {
   check(r.ok && r.processedCount === 1 && r.factsInserted === 0, 'string-only facts neither crash nor block progress: ' + JSON.stringify(r));
 
   // ── v1.23 保真链路：多主题拆条 / 引用校验 / hard_facts 证据 / parent_id / 证据附录 / critical 保护 ──
-  await source('v2', '端口 3318，版本 1.2.3，路径 D:\\AI\\x。先做 A。再做 B。', 'v2-src');
+  await source('v2', '端口 3318，版本 1.2.3，路径 /srv/app/x。先做 A。再做 B。', 'v2-src');
   respond = body => json({
     processedSourceIds: ['v2-src'],
     summary: '导航',

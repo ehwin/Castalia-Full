@@ -32,16 +32,18 @@ FALLBACK = {
     "app": {"name": "Castalia 记忆体", "version": "1.22.0",
             "publisher": "Castalia 记忆体项目", "desc": "记忆体联邦控制台与运行时看护"},
     "paths": {
-        "home": r"D:\castalia",
-        "run": r"D:\castalia\run\Castalia",
-        "lobehubRun": r"D:\castalia\run\LobeHub",
-        "banks": r"D:\castalia\memory-banks",
-        "anima": r"D:\castalia\run\Castalia-Anima",
-        "full": r"D:\castalia\run\Castalia-Federation",
-        "airiBase": r"D:\system\AIRI",
-        "lobehubDir": r"D:\AI\lobehub",
-        "node": r"D:\castalia\run\Castalia\bin\CastaliaNode.exe",
-        "pythonHost": r"D:\castalia\run\Castalia\Castalia\Castalia.exe",
+        # 回退默认值一律用相对路径/环境变量，开源用户按自己的目录覆盖；
+        # 绝对路径由 CASTALIA_HOME 给出（见 _resolve_paths）。
+        "home": os.environ.get("CASTALIA_HOME", ""),
+        "run": "run/Castalia",
+        "lobehubRun": "run/LobeHub",
+        "banks": "memory-banks",
+        "anima": "run/Castalia-Anima",
+        "full": "run/Castalia-Federation",
+        "airiBase": os.environ.get("AIRI_HOME", "run/AIRI"),
+        "lobehubDir": os.environ.get("LOBEHUB_DIR", "run/LobeHub"),
+        "node": "run/Castalia/bin/CastaliaNode.exe",
+        "pythonHost": "run/Castalia/Castalia/Castalia.exe",
     },
     "instances": [
         {"id": "hermes", "label": "Hermes 记忆体", "variant": "full",
@@ -62,8 +64,6 @@ FALLBACK = {
          "instance": "dsh", "char": "dsh", "project": "dsh", "bank": "dsh"},
         {"id": "lobehub-bridge", "name": "LobeHub 记忆桥", "port": 3310,
          "instance": "lobehub", "char": "lobehub", "project": "lobehub", "bank": "lobehub"},
-        {"id": "shushu-bridge", "name": "术数记忆桥", "port": 3312,
-         "instance": "lobehub", "char": "shushu", "project": "shushu", "bank": "lobehub"},
     ],
     "viz": [
         {"id": "dsh", "name": "DSH 星图", "port": 3347, "instance": "dsh",
@@ -88,16 +88,16 @@ FALLBACK = {
               "script": "run/yuan_embed_server.py", "cwd": "run"},
     "extraServices": [
         {"id": "lemonade", "name": "AIRI 分拣", "port": 13305, "instance": "airi",
-         "program": r"D:\AI\Lemonade\bin\LemonadeServer.exe", "cwd": r"D:\AI\Lemonade\bin"},
+         "program": os.environ.get("LEMONADE_EXE", "LemonadeServer.exe"), "cwd": os.environ.get("LEMONADE_BIN", ".")},
     ],
     # 桌面外壳(原生窗口 GUI):存在此段 → 托盘「打开…」入口优先送进外壳窗口
     "shell": {"id": "shell", "name": "控制台", "port": 3397},
     "tray": {"id": "tray", "name": "托盘", "port": 3398},
     "federation": [
-        {"name": "DSH", "dir": "D:/castalia/memory-banks/dsh"},
-        {"name": "Hermes", "dir": "D:/castalia/memory-banks/hermes"},
-        {"name": "LobeHub", "dir": "D:/castalia/memory-banks/lobehub"},
-        {"name": "AIRI", "dir": "D:/castalia/memory-banks/airi"},
+        {"name": "DSH", "dir": "<CASTALIA_BANKS>/dsh"},
+        {"name": "Hermes", "dir": "<CASTALIA_BANKS>/hermes"},
+        {"name": "LobeHub", "dir": "<CASTALIA_BANKS>/lobehub"},
+        {"name": "AIRI", "dir": "<CASTALIA_BANKS>/airi"},
     ],
 }
 
@@ -153,6 +153,9 @@ class Config:
         # LobeHub compose 栈随托盘启动(2026-10-01):把「开机即起 LobeHub」接进托盘启动流程。
         # autoStart=false 时只保留托盘菜单里的手动开关(旧行为)。
         self.LOBEHUB_BOOT = self._lobehub_boot(data.get("lobehub"))
+        # MTK 远程入口(手机端 8766)随托盘启动 + 掉线自愈(2026-11-01):把「要用的时候连不上」
+        # 交给托盘兜底 —— 只要托盘在,8766 就在。默认开(与 LobeHub 相反),因为它几乎不吃资源。
+        self.MTK_BOOT = self._mtk_boot(data.get("mtk"))
 
     # ── 内部工具 ──
     def _keep(self, inst):
@@ -225,7 +228,7 @@ class Config:
             env["CASTALIA_FOREIGN_NAMES"] = ",".join(gate["foreignNames"])
         if gate.get("homeNames"):
             env["CASTALIA_HOME_NAMES"] = json.dumps(gate["homeNames"], ensure_ascii=False)
-        # v1.12: 该桥可用自己的 env 覆盖引擎变量(例:shushu-bridge 挂保真反思提示词,
+        # v1.12: 该桥可用自己的 env 覆盖引擎变量(例:某个桥可挂保真反思提示词,
         # 不影响 lobehub 主库);值支持 paths 键前缀与 ${VAR} 展开。
         for k, v in (b.get("env") or {}).items():
             env[str(k)] = self._resolve(v) if isinstance(v, str) else str(v)
@@ -260,8 +263,13 @@ class Config:
         env.update(self._global_env())
         for k, val in (v.get("env") or {}).items():
             env[k] = self._resolve(val)
-        return {"id": v["id"], "name": v["name"], "port": int(v["port"]),
+        # id 加 viz- 前缀(2026-10-30):星图原先与记忆实例共用 id(hermes/dsh/lobehub/airi/full),
+        # 而实例 id 也在 service-state 里占同名键 —— 星图开关一写 desired 就改到别人头上,
+        # 按需判定(service_wanted)也跟着互相污染。星图是独立服务,id 必须独立。
+        return {"id": "viz-" + v["id"], "name": v["name"], "port": int(v["port"]),
                 "instance": v.get("instance"), "cwd": cwd, "env": env,
+                # 按需服务:没人显式要过就不起(见 castalia_tray.service_wanted)
+                "onDemand": bool(v.get("onDemand")),
                 "cmd": [self.NODE, os.path.join(cwd, "server.mjs")]}
 
     def _airi_proxy(self, ap):
@@ -357,19 +365,71 @@ class Config:
         return {"id": t.get("id", "tray"), "name": t.get("name", "托盘"), "port": port}
 
     def _lobehub_boot(self, d):
-        """LobeHub compose 栈的随托盘启动配置(autoStart / delaySeconds)。
+        """LobeHub compose 栈的随托盘启动 / 空闲退栈配置。
 
         autoStart: 托盘启动后顺带把栈拉起(需要 WSL + docker);默认 false,保持旧行为。
         delaySeconds: 启动延迟,给开机 IO 峰值留余量(默认 45s)。
+        idleShutdownMinutes: 栈空闲(到 :3210 无活跃连接)多少分钟后自动 compose down
+            并 `wsl --terminate` 把 VM 退掉 —— 容器停掉不等于内存还回来,vmmem 挂在实例上。
+            0 = 关闭自动退栈(栈一直挂着)。
+        wslDistro: 需要退掉的 WSL 实例名(默认 Ubuntu-24.04)。
         """
         d = d or {}
         try:
             delay = float(d.get("delaySeconds", 45))
         except Exception:
             delay = 45.0
+        try:
+            idle = float(d.get("idleShutdownMinutes", 5) or 0)
+        except Exception:
+            idle = 5.0
         return {
             "autoStart": bool(d.get("autoStart", False)),
             "delaySeconds": max(0.0, delay),
+            "idleShutdownMinutes": max(0.0, idle),
+            "wslDistro": str(d.get("wslDistro") or "Ubuntu-24.04"),
+        }
+
+    def _mtk_boot(self, d):
+        """MTK 远程入口(手机端 8766)的随托盘启动 / 掉线自愈配置。
+
+        autoStart: 托盘启动后确保 MTK 在跑。**默认 true** —— 用户要的是「需要的时候一定连得上」,
+            而 MTK 一个 headless 常驻只占几十 MB,和 LobeHub(要 WSL+docker)不是一回事。
+        delaySeconds: 启动延迟(默认 10s),避开托盘自己起桥/星图的 IO 峰值。
+        exe / args: 启动哪个 exe、带什么参数;留空用 MTK_HOME 下的 MTK.exe --headless。
+        port: 手机入口端口(默认 8766),只用于探活,不参与启动。
+        url: 手机入口地址;留空按「本机局域网 IP + port」拼。
+        keepAlive / keepAliveSeconds: 托盘运行期间每隔 N 秒探一次,掉线就重新拉起(默认 60s)。
+        """
+        d = d or {}
+
+        def _num(key, default):
+            try:
+                return max(0.0, float(d.get(key, default)))
+            except Exception:
+                return float(default)
+
+        exe = str(d.get("exe") or os.path.join(os.environ.get("MTK_HOME", "MTK"), "MTK.exe")).strip()
+        try:
+            exe = os.path.normpath(os.path.expandvars(self._resolve(exe)))
+        except Exception:
+            exe = os.path.normpath(exe)
+        args = d.get("args")
+        if not isinstance(args, list) or not args:
+            args = ["--headless"]
+        try:
+            port = int(d.get("port") or 8766)
+        except Exception:
+            port = 8766
+        return {
+            "autoStart": bool(d.get("autoStart", True)),
+            "delaySeconds": _num("delaySeconds", 10),
+            "exe": exe,
+            "args": [str(a) for a in args],
+            "port": port,
+            "url": str(d.get("url") or ""),
+            "keepAlive": bool(d.get("keepAlive", True)),
+            "keepAliveSeconds": max(15.0, _num("keepAliveSeconds", 60)),
         }
 
     def _webapp(self, w):
@@ -391,7 +451,10 @@ class Config:
                 "instance": e.get("instance"),
                 # 第三方分拣/推理服务一律按需：常驻只会白烧显存/内存
                 "onDemand": bool(e.get("onDemand")),
-                "cmd": [self._resolve(e["program"])] if e.get("program") else [],
+                # args(2026-10-30): 允许附带服务是脚本而非单 exe —— 心灵传感器(NPU) 是
+                # `node psyche_npu.mjs --serve`，没有 args 就只能塞 bat 壳，多一层失败点。
+                "cmd": ([self._resolve(e["program"])] + [str(a) for a in (e.get("args") or [])])
+                if e.get("program") else [],
                 "cwd": self._resolve(e.get("cwd", ""))}
 
     def extra(self, service_id):

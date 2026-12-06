@@ -13,6 +13,7 @@
  */
 // ⚠️ 必须第一个 import:加载 config.json 覆盖环境变量(嵌入/反思配置)
 import './configLoader.js';
+import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -35,6 +36,7 @@ import { fedSearchAll, resolveFedLibraries } from './federation/index.js';
 import { runReflectAll } from './reflectAll.js';
 import { ingestEvents, searchEvents, eventStats } from './events.js';
 import { adjudicateInjection, gateModeFromEnv } from './injectGate.js';
+import { domainOf, loadDomains } from './domains.js';
 
 /** memory_context 的总字符预算（v1.24：从"盲切"改成按段配额装箱；超预算按优先级整条裁） */
 const PROMPT_BUDGET = Number(process.env.MEMORY_CONTEXT_BUDGET || 24000);
@@ -152,6 +154,9 @@ register(
       const r = args.projects && args.projects.length > 0
         ? await searchMemoryAcross({ ...base, projects: args.projects })
         : await searchMemory({ ...base, profile: 'balanced', project: args.project });
+      const memoryRoot = currentMemDir();
+      const domainRegistry = loadDomains(memoryRoot);
+      const memoryInstance = path.basename(path.resolve(memoryRoot));
       // 对级裁决（默认 off，与 Lite 同模块）。shadow 只回决策、不改结果；on 只留 label=A。
       let rows = r;
       let gateInfo: any = undefined;
@@ -181,6 +186,7 @@ register(
         count: rows.length,
         results: rows.map(m => ({
           project: m.project,
+          memoryDomain: domainOf(domainRegistry, memoryInstance, m.project),
           id: m.id,
           text: m.text.length > 200 ? m.text.substring(0, 200) + '…' : m.text,
           truncated: m.text.length > 200,
@@ -854,6 +860,8 @@ register(
         op: 'get',
         result: {
           id: row.id,
+          project: proj,
+          memoryDomain: domainOf(loadDomains(currentMemDir()), path.basename(path.resolve(currentMemDir())), proj),
           text: row.text,
           truncated: false,
           type: row.type,
@@ -1316,6 +1324,8 @@ register(
   {
     query: z.string().describe('Query text'),
     topK: z.number().optional().describe('Max results per library (default 5)'),
+    members: z.array(z.string()).optional().describe('Restrict to these federation member ids'),
+    school: z.string().trim().min(1).optional().describe('Exact canonical source school; excludes hits explicitly tagged with a different school; untagged experience hits are kept'),
     mode: z.enum(['text', 'vector']).optional().describe('text = LIKE substring search (default); vector = reserved for sqlite-vec KNN (falls back to text in this build)'),
   },
   async (args) => {
@@ -1323,7 +1333,7 @@ register(
       const topK = Math.min(50, Math.max(1, Math.floor(Number(args.topK ?? 5)) || 5));
       // 接口化(v1.14):并发检索所有成员(本实例 + 配置的成员),
       // 成员可以是同机目录(local-dir)或 MCP 端点(mcp-http),单成员失败不影响整体。
-      const { hits, members, errors } = await fedSearchAll(currentMemDir(), args.query, topK);
+      const { hits, members, errors } = await fedSearchAll(currentMemDir(), args.query, topK, process.env, args.members, args.school);
       return ok({
         op: 'memory_search_all',
         query: args.query,
@@ -1336,6 +1346,7 @@ register(
           member: r.member,
           project: r.project,
           memType: r.memType,
+          school: r.school,
           id: r.id,
           text: r.text,
           score: r.score,

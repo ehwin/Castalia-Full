@@ -5,11 +5,11 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const ROOT = 'D:/AI/castalia/memory-banks';
+const ROOT = process.env.CASTALIA_BANK_ROOT || 'memory-banks';
 const MT = ['general', 'user', 'feedback', 'project', 'reference'];
 const apply = process.argv.includes('--apply');
 const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-const backupRoot = path.join('D:/AI/castalia/_backups', `dedupe-${stamp}`);
+const backupRoot = path.join(process.env.CASTALIA_BACKUP_ROOT || '_backups', `dedupe-${stamp}`);
 let groups = 0, removed = 0;
 
 for (const bank of fs.readdirSync(ROOT)) {

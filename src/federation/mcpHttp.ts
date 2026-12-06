@@ -193,7 +193,7 @@ export class McpHttpProvider implements FedProvider {
    * 形状不对（没有 results 数组 / 文本不是 JSON / 显式 ok:false）返回 null，
    * 让调用方按失败处理 —— 只有确认是 memory_search 的返回，空数组才算“零命中”。
    */
-  private mapHits(result: any): FedHit[] | null {
+  private mapHits(result: any, school?: string): FedHit[] | null {
     if (!result) return null;
     let payload: any = result.structuredContent ?? null;
     if (!payload) {
@@ -209,10 +209,16 @@ export class McpHttpProvider implements FedProvider {
     }
     const rows: any[] | null = Array.isArray(payload?.results) ? payload.results : null;
     if (!rows) return null;
-    return rows.map(r => ({
+    // school 只排除“明确标了别派”的命中；没有 school 的经验/复盘命中必须保留。
+    // 远端未带 school 不等于“别派”，不能静默丢。2026-11-18 链路复查修正。
+    return rows.filter(r => {
+      if (!school) return true;
+      return r.school == null || r.school === school;
+    }).map(r => ({
       instance: this.id,
       project: String(r.project ?? 'default'),
       memType: r.memType ?? r.mem_type,
+      school: typeof r.school === 'string' ? r.school : undefined,
       id: String(r.id ?? ''),
       text: String(r.text ?? ''),
       score: Number.isFinite(Number(r.score)) ? Number(r.score) : 0,
@@ -256,11 +262,11 @@ export class McpHttpProvider implements FedProvider {
     }
   }
 
-  async search(query: string, topK: number): Promise<FedSearchOutcome> {
+  async search(query: string, topK: number, school?: string): Promise<FedSearchOutcome> {
     // 失败一律抛出/写进 errors，由聚合层收集 —— 静默返回空会让
     // “某个成员掉线”看起来像“确实没有命中”，这是运维上最坑的一种假象。
-    const result = await this.callTool(this.tool, { query, topK });
-    const hits = this.mapHits(result);
+    const result = await this.callTool(this.tool, { query, topK, ...(school ? { school } : {}) });
+    const hits = this.mapHits(result, school);
     if (hits === null) {
       throw new Error(`无法解析 ${this.tool} 的返回（缺 results 数组或不是 JSON）(${this.endpoint})`);
     }

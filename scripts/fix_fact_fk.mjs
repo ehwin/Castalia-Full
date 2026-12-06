@@ -3,7 +3,7 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const ROOT = 'D:/AI/castalia/memory-banks';
+const ROOT = process.env.CASTALIA_BANK_ROOT || 'memory-banks';
 const apply = process.argv.includes('--apply');
 let total = 0;
 for (const bank of fs.readdirSync(ROOT)) {

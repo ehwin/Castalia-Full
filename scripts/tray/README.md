@@ -1,7 +1,7 @@
 # 托盘运行时（源）
 
 这里是 Castalia **托盘 / 守护 / 外壳 / 会话钩子**的唯一源码。运行时读取的副本在
-`run/Castalia/scripts`（主目录），各实例镜像在 `run/LobeHub/scripts`、`D:/system/AIRI/scripts`。
+`run/Castalia/scripts`（主目录），各实例镜像在 `run/<实例>/scripts`。
 
 ```
 Castalia-Full/scripts/tray/          ← 版本控制里的唯一源（改这里）
@@ -10,7 +10,7 @@ Castalia-Full/scripts/tray/          ← 版本控制里的唯一源（改这里
 run/Castalia/scripts/                ← 主目录：托盘进程、计划任务（Castalia Guard / Hermes Hook）读这里
    │  sync_to_instances.py           主目录 → 各实例镜像（原有机制，实例清单只此一份）
    ▼
-run/LobeHub/scripts/  +  D:/system/AIRI/scripts/
+run/<实例>/scripts/
 ```
 
 ```bash

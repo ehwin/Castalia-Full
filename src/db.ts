@@ -262,7 +262,7 @@ export function healVecOrphans(db: Database.Database): { memory: number; facts: 
 }
 
 /** memory 目录:env MEMORY_DB_DIR 或 <cwd>/memory/ */
-function memDir(): string {
+export function memDir(): string {
   const dir = process.env.MEMORY_DB_DIR;
   return dir && dir.trim().length > 0 ? dir.trim() : path.join(process.cwd(), 'memory');
 }
@@ -513,6 +513,7 @@ export function initProjectSchema(db: Database.Database) {
   try { db.exec(`ALTER TABLE memory ADD COLUMN project TEXT DEFAULT 'default'`); } catch (_e) { debugCatch('db:ddl', _e); /* already exists */ }
   try { db.exec(`ALTER TABLE facts ADD COLUMN project TEXT DEFAULT 'default'`); } catch (_e) { debugCatch('db:ddl', _e); /* already exists */ }
   try { db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_project ON memory(project, is_active)`); } catch (_e) { debugCatch('db:ddl', _e); }
+  try { db.exec(`CREATE INDEX IF NOT EXISTS idx_memory_text_norm ON memory(project, LOWER(TRIM(text)))`); } catch (_e) { debugCatch('db:ddl', _e); }
   try { db.exec(`CREATE INDEX IF NOT EXISTS idx_facts_project ON facts(project, is_active)`); } catch (_e) { debugCatch('db:ddl', _e); }
 
   // v6.0: session_id column for session-level memory (reserved, no logic added yet)
@@ -632,6 +633,14 @@ export function initProjectSchema(db: Database.Database) {
       END`);
       // 建表后立刻用现有行回填（外部内容表的一次性 rebuild）
       db.exec(`INSERT INTO memory_fts(memory_fts) VALUES('rebuild')`);
+    } else {
+      try {
+        const ftsHas = db.prepare('SELECT 1 FROM memory_fts LIMIT 1').get();
+        if (!ftsHas) {
+          const memHas = db.prepare('SELECT 1 FROM memory LIMIT 1').get();
+          if (memHas) db.exec(`INSERT INTO memory_fts(memory_fts) VALUES('rebuild')`);
+        }
+      } catch { /* 旧库缺表结构时忽略 */ }
     }
   } catch (e: any) {
     // 无 FTS5 的构建：检索侧会自动回落到 LIKE，这里只记一次日志

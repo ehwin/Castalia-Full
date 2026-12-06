@@ -8,20 +8,20 @@
   },
   "env": {
     "_comment": "部署级个性化:公共源码默认中性(助手=助手、不绑定具体领域);本机在这里恢复。",
-    "CASTALIA_ASSISTANT_NAME": "尤诺",
-    "REFLECT_VERBATIM_PROJECTS": "shushu,术数,bazi,ziwei",
+    "CASTALIA_ASSISTANT_NAME": "Assistant",
+    "REFLECT_VERBATIM_PROJECTS": "",
     "REFLECT_EVIDENCE_PROJECTS": "engineering,工程,castalia,lobehub,dsh,hermes"
   },
   "paths": {
-    "home": "D:/AI/castalia",
-    "run": "D:/AI/castalia/run/Castalia",
-    "lobehubRun": "D:/AI/castalia/run/LobeHub",
-    "banks": "D:/AI/castalia/memory-banks",
-    "anima": "D:/AI/castalia/run/Castalia-Anima",
-    "airiBase": "D:/system/AIRI",
-    "lobehubDir": "D:/AI/lobehub",
-    "node": "D:/AI/castalia/run/Castalia/bin/CastaliaNode.exe",
-    "pythonHost": "D:/AI/castalia/run/Castalia/Castalia/Castalia.exe",
+    "home": "<CASTALIA_HOME>",
+    "run": "<CASTALIA_RUN>/Castalia",
+    "lobehubRun": "<CASTALIA_RUN>/LobeHub",
+    "banks": "<CASTALIA_BANKS>",
+    "anima": "<CASTALIA_RUN>/Castalia-Anima",
+    "airiBase": "<AIRI_HOME>",
+    "lobehubDir": "<LOBEHUB_DIR>",
+    "node": "<CASTALIA_RUN>/Castalia/bin/CastaliaNode.exe",
+    "pythonHost": "<CASTALIA_RUN>/Castalia/Castalia/Castalia.exe",
     "runFed": "run/Castalia-Federation"
   },
   "instances": [
@@ -80,21 +80,6 @@
       "char": "lobehub",
       "project": "lobehub",
       "bank": "lobehub"
-    },
-    {
-      "id": "shushu-bridge",
-      "name": "术数记忆桥",
-      "port": 3312,
-      "instance": "lobehub",
-      "char": "shushu",
-      "project": "shushu",
-      "bank": "lobehub",
-      "env": {
-        "REFLECT_PROMPT_FILE": "D:/AI/castalia/run/Castalia/scripts/prompts/shushu-reflect.md",
-        "CONSOLIDATE_PROMPT_FILE": "D:/AI/castalia/run/Castalia/scripts/prompts/shushu-consolidate.md",
-        "CONSOLIDATE_AUTO_ON_START": "0",
-        "REFLECT_MAX_FACTS": "8"
-      }
     },
     {
       "id": "hermes-bridge",
@@ -169,11 +154,11 @@
       "name": "Full 汇总星图",
       "port": 3348,
       "instance": "full",
-      "dir": "D:/AI/castalia/Castalia-Full/web",
+      "dir": "<CASTALIA_HOME>/Castalia-Full/web",
       "bank": "full",
       "federation": true,
       "env": {
-        "CASTALIA_MCP": "D:/AI/castalia/Castalia-Full/dist/index.js",
+        "CASTALIA_MCP": "<CASTALIA_HOME>/Castalia-Full/dist/index.js",
         "GRAPH_CATEGORY_INSTANCES": "airi"
       }
     }
@@ -204,31 +189,31 @@
       "name": "AIRI 分拣",
       "port": 13305,
       "instance": "airi",
-      "program": "D:/AI/Lemonade/bin/LemonadeServer.exe",
-      "cwd": "D:/AI/Lemonade/bin",
+      "program": "<LEMONADE_SERVER>",
+      "cwd": "<LEMONADE_BIN>",
       "onDemand": true
     }
   ],
   "federation": [
     {
       "name": "Hermes",
-      "dir": "D:/AI/castalia/memory-banks/hermes"
+      "dir": "<CASTALIA_BANKS>/hermes"
     },
     {
       "name": "DSH",
-      "dir": "D:/AI/castalia/memory-banks/dsh"
+      "dir": "<CASTALIA_BANKS>/dsh"
     },
     {
       "name": "LobeHub",
-      "dir": "D:/AI/castalia/memory-banks/lobehub"
+      "dir": "<CASTALIA_BANKS>/lobehub"
     },
     {
       "name": "AIRI",
-      "dir": "D:/AI/castalia/memory-banks/airi"
+      "dir": "<CASTALIA_BANKS>/airi"
     },
     {
       "name": "Full",
-      "dir": "D:/AI/castalia/memory-banks/full"
+      "dir": "<CASTALIA_BANKS>/full"
     }
   ],
   "shell": {
@@ -252,6 +237,17 @@
     "_comment": "托盘启动后是否顺带把 LobeHub 栈拉起(需 WSL+docker)。autoStart=false = 只保留托盘菜单里的手动开关(旧行为)。delaySeconds 给开机 IO 峰值留余量。compose 目录取自 paths.lobehubDir。",
     "autoStart": false,
     "delaySeconds": 45
+  },
+  "mtk": {
+    "_comment": "MTK 远程入口（手机 8766）：托盘负责「要用的时候一定连得上」。autoStart=托盘起来后自动把它拉起；keepAlive 每 keepAliveSeconds 秒探活，掉线自动补。exe 指向装好的那份（默认 <MTK_HOME>/MTK.exe，可用环境变量 MTK_HOME 覆盖），不要指回开发树。url 留空 = 按本机局域网 IP + port 拼。",
+    "autoStart": true,
+    "delaySeconds": 10,
+    "exe": "<MTK_HOME>/MTK.exe",
+    "args": ["--headless"],
+    "port": 8766,
+    "url": "",
+    "keepAlive": true,
+    "keepAliveSeconds": 60
   },
   "federationService": {
     "id": "federation-bridge",
@@ -308,11 +304,6 @@
       "lobehub": [
         "LobeHub"
       ],
-      "shushu": [
-        "AIRI",
-        "Castalia",
-        "LobeHub"
-      ],
       "hermes": [
         "Hermes"
       ],
@@ -324,7 +315,7 @@
   },
   "hermesHook": {
     "bridgeId": "hermes-bridge",
-    "db": "D:/AI/hermes-home/state.db",
+    "db": "<HERMES_HOME>/state.db",
     "project": "hermes",
     "batch": 30,
     "lookbackHours": 1,

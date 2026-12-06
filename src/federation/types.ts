@@ -37,6 +37,8 @@ export interface FedHit {
   createdAt: string | null;
   /** memdir 分类(user/feedback/project/reference/general),旧结构库没有 */
   memType?: string;
+  /** Canonical source school label (free-form, e.g. a research line), when available. */
+  school?: string;
   /** 该命中来自哪个成员(provider id),便于上层按成员过滤/加权 */
   member?: string;
 }
@@ -96,7 +98,7 @@ export interface FedProvider {
    * 失败（工具 isError、目录不可读、返回体无法解析）写进 errors，不要返回空数组了事 ——
    * 空数组会被上层当成“这个成员确实没有这条记忆”。
    */
-  search(query: string, topK: number): Promise<FedSearchOutcome>;
+  search(query: string, topK: number, school?: string): Promise<FedSearchOutcome>;
 
   /**
    * 列出可直读的库文件。只有 local-dir 类成员实现它;

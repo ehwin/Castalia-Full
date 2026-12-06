@@ -28,6 +28,7 @@ export async function fedSearchAll(
   topK: number,
   env: NodeJS.ProcessEnv = process.env,
   memberIds?: string[],
+  school?: string,
 ): Promise<{ hits: FedHit[]; members: number; errors: string[] }> {
   let providers = buildProviders(ownDir, env);
   if (memberIds && memberIds.length > 0) {
@@ -37,7 +38,7 @@ export async function fedSearchAll(
   const errors: string[] = [];
   const settled = await Promise.all(providers.map(async p => {
     try {
-      const outcome = await p.search(query, topK);
+      const outcome = await p.search(query, topK, school?.trim() || undefined);
       // 成员内部的部分失败（单库损坏、工具 isError）也要进 errors，不能只留 console
       for (const e of outcome.errors ?? []) errors.push(`[${p.id}] ${e}`);
       return outcome.hits ?? [];

@@ -2,7 +2,7 @@
  * v1.23 数据体检（只读）：对单个记忆库检查昨天上线的几项改动在真实数据上的落地情况。
  *
  * 用法（在 Castalia-Full 目录下）：
- *   node scripts/diag_v123.mjs --bank D:/AI/castalia/memory-banks/dsh --project dsh [--json]
+ *   node scripts/diag_v123.mjs --bank <BANK_DIR> --project dsh [--json]
  *
  * 检查项：
  *   - parent_id：叶子是否真的指回原文、父是否还存在、跨库父是否可回捞

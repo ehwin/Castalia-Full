@@ -5,7 +5,7 @@
 为什么需要它
 ------------
 托盘/守护/外壳/会话钩子这套代码此前只存在于运行时目录：run/Castalia/scripts 是"主目录"，
-run/LobeHub/scripts 与 D:/system/AIRI/scripts 是镜像（由 sync_to_instances.py 同步）。
+run/LobeHub/scripts 与其它平行栈的 scripts 目录是镜像（由 sync_to_instances.py 同步）。
 问题在于**主目录本身不在版本控制里**：一次重新部署就全丢，而且没人看得出镜像漂移了多久
 （2026-10-28 实测：主目录已领先一代，两个镜像共 10 个文件待更新）。
 
@@ -17,7 +17,7 @@ run/LobeHub/scripts 与 D:/system/AIRI/scripts 是镜像（由 sync_to_instances
     run/Castalia/scripts/         ← 主目录（运行时/计划任务读取的地方）
         │  sync_to_instances.py（已有机制，本脚本直接调用，不重造）
         ▼
-    run/LobeHub/scripts/  +  D:/system/AIRI/scripts/    ← 各实例镜像
+    run/<实例>/scripts/                              ← 各实例镜像
 
 分工是刻意的：**实例清单只写在 sync_to_instances.py 里**，本脚本不再维护第二份目标列表，
 否则又变成"两个轮子"。本脚本只管"源 → 主目录"，剩下那段交给它。
@@ -39,7 +39,7 @@ from pathlib import Path
 from deploy_paths import deploy_root
 
 ROOT = Path(__file__).resolve().parents[2]
-# 运行时根用 deploy_paths 解析:2026-10-29 起运行时在 D:\castalia,源码仓仍在 D:\AI\castalia
+# 运行时根用 deploy_paths 解析:运行时目录与源码仓分离,由 CASTALIA_DEPLOY_ROOT 或仓同级 run/ 决定
 SOURCE = ROOT / "Castalia-Full" / "scripts" / "tray"
 PRIMARY = deploy_root() / "run" / "Castalia" / "scripts"
 FANOUT = PRIMARY / "sync_to_instances.py"

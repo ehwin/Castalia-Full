@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 
-const ROOT = 'D:/AI/castalia/memory-banks';
+const ROOT = process.env.CASTALIA_BANK_ROOT || 'memory-banks';
 const MT = ['general', 'user', 'feedback', 'project', 'reference'];
 const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, ' ').trim();
 const libs = new Map();          // libKey -> Map(normText -> [rows])
